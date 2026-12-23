@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -101,7 +100,6 @@ def _parse_utc_timestamp(value: Any) -> Optional[float]:
 
 def _load_dashboard_config_from_env() -> DashboardConfig:
     env = os.environ
-    default_db = Path(__file__).resolve().parent / "data" / "siem.db"
     return DashboardConfig(
         environment=env.get("NIDPS_ENVIRONMENT", "development").strip().lower(),
         host=env.get("NIDPS_DASHBOARD_HOST", "127.0.0.1"),
@@ -118,7 +116,11 @@ def _load_dashboard_config_from_env() -> DashboardConfig:
         ),
         log_retention_days=int(env.get("NIDPS_LOG_RETENTION_DAYS", "30")),
         backup_retention_days=int(env.get("NIDPS_BACKUP_RETENTION_DAYS", "30")),
-        db_path=Path(env.get("NIDPS_DB_PATH", str(default_db))),
+        db_host=env.get("NIDPS_DB_HOST"),
+        db_port=env.get("NIDPS_DB_PORT"),
+        db_name=env.get("NIDPS_DB_NAME"),
+        db_user=env.get("NIDPS_DB_USER"),
+        db_password=env.get("NIDPS_DB_PASSWORD"),
         backup_dir=(
             Path(env["NIDPS_BACKUP_DIR"]) if env.get("NIDPS_BACKUP_DIR") else None
         ),
@@ -270,7 +272,7 @@ def _check_backup_dir(backup_dir: Optional[Path]) -> Dict[str, str]:
     try:
         backups = [
             path
-            for path in backup_dir.glob("siem-*.sqlite3")
+            for path in backup_dir.glob("siem-*.sql")
             if path.is_file() and path.stat().st_size > 0
         ]
         newest = max(backups, key=lambda path: path.stat().st_mtime, default=None)
@@ -278,7 +280,7 @@ def _check_backup_dir(backup_dir: Optional[Path]) -> Dict[str, str]:
             return {
                 "name": "Database backup",
                 "status": "BLOCKED",
-                "evidence": "No non-empty scheduled SQLite backup was found.",
+                "evidence": "No non-empty scheduled PostgreSQL backup was found.",
             }
         age_seconds = time.time() - newest.stat().st_mtime
         if age_seconds < -300:
@@ -293,24 +295,19 @@ def _check_backup_dir(backup_dir: Optional[Path]) -> Dict[str, str]:
                 "status": "BLOCKED",
                 "evidence": "Newest backup is older than the 26-hour freshness limit.",
             }
-        conn = sqlite3.connect(f"{newest.resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            row = conn.execute("PRAGMA quick_check").fetchone()
-            integrity = str(row[0]) if row else "unknown"
-        finally:
-            conn.close()
-        if integrity.lower() != "ok":
+        head = newest.read_text(encoding="utf-8", errors="replace")[:2048]
+        if "PostgreSQL database dump" not in head:
             return {
                 "name": "Database backup",
                 "status": "BLOCKED",
-                "evidence": f"Newest backup failed SQLite quick_check: {integrity}.",
+                "evidence": "Newest backup failed the pg_dump content check.",
             }
         return {
             "name": "Database backup",
             "status": "PASS",
             "evidence": f"Verified backup {newest.name} is {age_seconds / 3600:.1f} hours old.",
         }
-    except (OSError, sqlite3.DatabaseError) as exc:
+    except OSError as exc:
         return {
             "name": "Database backup",
             "status": "BLOCKED",
@@ -367,7 +364,7 @@ def run_preflight(models_dir: Optional[Path] = None) -> Dict[str, Any]:
                 {
                     "name": "Dashboard production configuration",
                     "status": "PASS",
-                    "evidence": "Production Entra OIDC, HTTPS origin, token, and external DB path validated.",
+                    "evidence": "Production Entra OIDC, HTTPS origin, token, and explicit PostgreSQL target validated.",
                 }
             )
     except ValueError as exc:

@@ -174,7 +174,10 @@ def create_app(
                         )
                         last_tailer_error = error_message
                 try:
-                    await asyncio.wait_for(stop_flag.wait(), timeout=0.01)
+                    await asyncio.wait_for(
+                        stop_flag.wait(),
+                        timeout=max(0.001, orch.ingestion_config.poll_interval_s),
+                    )
                 except asyncio.TimeoutError:
                     continue
 

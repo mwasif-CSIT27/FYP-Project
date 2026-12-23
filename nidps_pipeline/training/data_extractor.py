@@ -25,7 +25,7 @@ _PIPELINE_DIR = str(Path(__file__).resolve().parent.parent)
 if _PIPELINE_DIR not in sys.path:
     sys.path.insert(0, _PIPELINE_DIR)
 
-from config import (
+from nidps_pipeline.config import (
     CLASS_NAMES,
     DATA_DIR,
     RANDOM_SEED,

@@ -101,10 +101,9 @@ flow-timeouts:
     emergency-established: 10
     emergency-bypassed: 10
 
-default-rule-path: "e:\\ML Based NIDPS\\NIDPS 1\\NIDPS 1\\nidps_pipeline\\suricata\\rules"
+default-rule-path: "rules"
 
 rule-files:
-  - emerging-nidps.rules
   - ml_dynamic.rules
 
 classification-file: "C:\\Program Files\\Suricata\\classification.config"

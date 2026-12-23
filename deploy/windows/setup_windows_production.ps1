@@ -15,7 +15,6 @@ if (-not (Test-Path $PythonExe)) {
 }
 
 $subDirs = @(
-    (Join-Path $DataRoot "data"),
     (Join-Path $DataRoot "backups"),
     (Join-Path $DataRoot "config")
 )
@@ -51,7 +50,7 @@ $trigger = New-ScheduledTaskTrigger -Daily -At $BackupTime
 $principal = New-ScheduledTaskPrincipal -UserId $ServiceAccount -LogonType ServiceAccount -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 
-if ($PSCmdlet.ShouldProcess($TaskName, "Register daily SQLite backup scheduled task")) {
+if ($PSCmdlet.ShouldProcess($TaskName, "Register daily PostgreSQL backup scheduled task")) {
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $action `

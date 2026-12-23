@@ -1,48 +1,175 @@
-"""Thread-safe SQLite (WAL) SIEM Store for Layer 6."""
+"""Thread-safe PostgreSQL SIEM Store for Layer 6."""
 from __future__ import annotations
 
+import glob
 import hashlib
 import ipaddress
 import json
 import os
 import re
 import shlex
-import sqlite3
+import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
+import psycopg2
+import psycopg2.extensions
+import psycopg2.extras
+from psycopg2.extras import DictCursor, execute_values
+
+# ---------------------------------------------------------------------------
+# Connection helpers
+# ---------------------------------------------------------------------------
+
+class _PGConnection:
+    """Adapter over a psycopg2 connection that adds a SQLite-style execute()
+    convenience method so call sites and tests can keep using conn.execute()."""
+
+    def __init__(self, conn: Any) -> None:
+        object.__setattr__(self, "_conn", conn)
+
+    def execute(self, query: str, params: Optional[Any] = None) -> Any:
+        cur = self._conn.cursor()
+        if params is None:
+            cur.execute(query)
+        else:
+            cur.execute(query, params)
+        return cur
+
+    def cursor(self) -> Any:
+        return self._conn.cursor()
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+
+_DEFAULT_DBNAME = "ML based NIDPS"
+
+
+def _env_db_target() -> Dict[str, Optional[str]]:
+    """Read the configured Postgres target from the NIDPS_DB_* environment."""
+    return {
+        "host": os.environ.get("NIDPS_DB_HOST", "127.0.0.1"),
+        "port": os.environ.get("NIDPS_DB_PORT", "5432"),
+        "dbname": os.environ.get("NIDPS_DB_NAME", _DEFAULT_DBNAME),
+        "user": os.environ.get("NIDPS_DB_USER", "postgres"),
+        "password": os.environ.get("NIDPS_DB_PASSWORD") or None,
+    }
+
+
+def _find_pg_tool(name: str) -> str:
+    """Locate a PostgreSQL client tool (pg_dump / psql) on this machine."""
+    found = shutil.which(name)
+    if found:
+        return found
+    patterns = [
+        rf"C:\Program Files\PostgreSQL\*\bin\{name}.exe",
+        rf"/c/Program Files/PostgreSQL/*/bin/{name}.exe",
+        f"/usr/bin/{name}",
+        f"/usr/local/bin/{name}",
+    ]
+    for pattern in patterns:
+        matches = sorted(glob.glob(pattern), reverse=True)
+        if matches:
+            return matches[0]
+    raise RuntimeError(f"PostgreSQL client tool '{name}' was not found on this machine.")
+
 
 class SIEMStore:
-    """Persistent SQLite store for fused decisions, TreeSHAP bundles, IPS rules, and analyst feedback."""
+    """Persistent PostgreSQL store for fused decisions, TreeSHAP bundles, IPS rules, and analyst feedback.
 
-    def __init__(self, db_path: Path, log_retention_days: int = 30) -> None:
+    A single long-lived connection (guarded by a process lock) backs every
+    call.  Epoch-seconds DOUBLE PRECISION timestamps keep all
+    time.strftime/localtime call sites unchanged.
+    """
+
+    def __init__(
+        self,
+        host: Optional[str] = None,
+        port: Optional[Union[str, int]] = None,
+        dbname: Optional[str] = None,
+        user: Optional[str] = None,
+        password: Optional[str] = None,
+        log_retention_days: int = 30,
+        create_if_missing: bool = False,
+    ) -> None:
         if not 1 <= int(log_retention_days) <= 3650:
             raise ValueError("log_retention_days must be between 1 and 3650.")
-        self.db_path = Path(db_path)
+        target = _env_db_target()
+        self._conn_kwargs: Dict[str, Any] = {
+            "host": host if host is not None else target["host"],
+            "port": str(port if port is not None else target["port"]),
+            "dbname": dbname if dbname is not None else target["dbname"],
+            "user": user if user is not None else target["user"],
+            "password": password if password is not None else target["password"],
+        }
         self.log_retention_days = int(log_retention_days)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_name = str(self._conn_kwargs["dbname"])
+        self.db_target = (
+            f"postgres://{self._conn_kwargs['user']}@{self._conn_kwargs['host']}:"
+            f"{self._conn_kwargs['port']}/{self._conn_kwargs['dbname']}"
+        )
         self._lock = threading.Lock()
         self._last_cleanup_at = 0.0
         self._last_integrity_check_at = 0.0
         self._integrity_result = "not_checked"
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        if create_if_missing:
+            self._create_database_if_missing()
+        self._conn = _PGConnection(
+            psycopg2.connect(cursor_factory=DictCursor, **self._conn_kwargs)
+        )
         self._init_schema()
         self.prune_expired_logs(force=True)
+
+    @classmethod
+    def from_config(cls, config: Any, log_retention_days: Optional[int] = None) -> "SIEMStore":
+        """Build a store from a DashboardConfig's Postgres fields."""
+        retention = config.log_retention_days if log_retention_days is None else log_retention_days
+        return cls(
+            host=getattr(config, "db_host", None),
+            port=getattr(config, "db_port", None),
+            dbname=getattr(config, "db_name", None),
+            user=getattr(config, "db_user", None),
+            password=getattr(config, "db_password", None),
+            log_retention_days=retention,
+        )
+
+    # Backwards-compatible attribute used by legacy call sites and tests.
+    @property
+    def db_path(self) -> str:
+        return self.db_target
+
+    def _create_database_if_missing(self) -> None:
+        kwargs = dict(self._conn_kwargs)
+        kwargs["dbname"] = "postgres"
+        admin = psycopg2.connect(**kwargs)
+        try:
+            admin.autocommit = True
+            with admin.cursor() as cur:
+                cur.execute(
+                    "CREATE DATABASE " + psycopg2.extensions.quote_ident(self.db_name)
+                )
+        finally:
+            admin.close()
 
     def _init_schema(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL;")
-            cur.execute("PRAGMA synchronous=NORMAL;")
-            cur.executescript(
+            cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS decisions (
                     decision_id TEXT PRIMARY KEY,
-                    flow_id INTEGER,
+                    flow_id BIGINT,
                     timestamp TEXT,
                     src_ip TEXT,
                     dst_ip TEXT,
@@ -51,14 +178,14 @@ class SIEMStore:
                     proto TEXT,
                     final_verdict TEXT,
                     severity TEXT,
-                    risk_score REAL,
+                    risk_score DOUBLE PRECISION,
                     canonical_attack_class TEXT,
                     recommended_action TEXT,
                     conflict_resolved INTEGER,
                     occurrence_count INTEGER,
-                    fusion_ms REAL,
+                    fusion_ms DOUBLE PRECISION,
                     payload_json TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at DOUBLE PRECISION NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_decisions_created ON decisions(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_decisions_sev ON decisions(severity);
@@ -66,14 +193,14 @@ class SIEMStore:
 
                 CREATE TABLE IF NOT EXISTS xai_bundles (
                     decision_id TEXT PRIMARY KEY,
-                    flow_id INTEGER,
-                    xai_ms REAL,
+                    flow_id BIGINT,
+                    xai_ms DOUBLE PRECISION,
                     bundle_json TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at DOUBLE PRECISION NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS enforced_rules (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                     decision_id TEXT NOT NULL,
                     sid INTEGER NOT NULL,
                     src_ip TEXT NOT NULL,
@@ -81,24 +208,24 @@ class SIEMStore:
                     platform TEXT NOT NULL,
                     status TEXT NOT NULL,
                     approved_by_role TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
+                    created_at DOUBLE PRECISION NOT NULL,
+                    expires_at DOUBLE PRECISION NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_rules_status ON enforced_rules(status);
 
                 CREATE TABLE IF NOT EXISTS analyst_feedback (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                     decision_id TEXT NOT NULL,
-                    flow_id INTEGER,
+                    flow_id BIGINT,
                     label TEXT NOT NULL,
                     analyst_role TEXT NOT NULL,
                     notes TEXT,
-                    created_at REAL NOT NULL
+                    created_at DOUBLE PRECISION NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS event_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at REAL NOT NULL,
+                    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    created_at DOUBLE PRECISION NOT NULL,
                     category TEXT NOT NULL,
                     level TEXT NOT NULL,
                     source TEXT NOT NULL,
@@ -114,10 +241,38 @@ class SIEMStore:
                     session_hash TEXT PRIMARY KEY,
                     payload_json TEXT NOT NULL,
                     authenticated INTEGER NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
+                    created_at DOUBLE PRECISION NOT NULL,
+                    expires_at DOUBLE PRECISION NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE OR REPLACE VIEW v_all_logs AS
+                SELECT
+                    'decision:' || d.decision_id AS log_id,
+                    d.created_at,
+                    'decision' AS category,
+                    d.severity AS level,
+                    'decision_fusion' AS source,
+                    d.final_verdict AS event_type,
+                    d.flow_id::text AS flow_id,
+                    d.canonical_attack_class AS message,
+                    d.payload_json AS details_json
+                FROM decisions d
+                UNION ALL
+                SELECT
+                    'event:' || e.id::text AS log_id,
+                    e.created_at,
+                    e.category,
+                    e.level,
+                    e.source,
+                    e.event_type,
+                    e.flow_id,
+                    e.message,
+                    e.details_json
+                FROM event_logs e
                 """
             )
             self._conn.commit()
@@ -129,12 +284,12 @@ class SIEMStore:
         cutoff = now - self.log_retention_days * 24 * 60 * 60
         with self._lock:
             self._conn.execute(
-                "DELETE FROM xai_bundles WHERE created_at < ? OR decision_id IN "
-                "(SELECT decision_id FROM decisions WHERE created_at < ?)",
+                "DELETE FROM xai_bundles WHERE created_at < %s OR decision_id IN "
+                "(SELECT decision_id FROM decisions WHERE created_at < %s)",
                 (cutoff, cutoff),
             )
-            self._conn.execute("DELETE FROM decisions WHERE created_at < ?", (cutoff,))
-            self._conn.execute("DELETE FROM event_logs WHERE created_at < ?", (cutoff,))
+            self._conn.execute("DELETE FROM decisions WHERE created_at < %s", (cutoff,))
+            self._conn.execute("DELETE FROM event_logs WHERE created_at < %s", (cutoff,))
             self._conn.commit()
             self._last_cleanup_at = now
 
@@ -147,14 +302,14 @@ class SIEMStore:
         now = time.time()
         with self._lock:
             row = self._conn.execute(
-                "SELECT payload_json, expires_at FROM auth_sessions WHERE session_hash = ?",
+                "SELECT payload_json, expires_at FROM auth_sessions WHERE session_hash = %s",
                 (session_hash,),
             ).fetchone()
             if row is None:
                 return None
             if float(row["expires_at"]) <= now:
                 self._conn.execute(
-                    "DELETE FROM auth_sessions WHERE session_hash = ?",
+                    "DELETE FROM auth_sessions WHERE session_hash = %s",
                     (session_hash,),
                 )
                 self._conn.commit()
@@ -176,14 +331,19 @@ class SIEMStore:
         authenticated = int(isinstance(payload.get("user"), dict))
         with self._lock:
             self._conn.execute(
-                "DELETE FROM auth_sessions WHERE expires_at <= ?",
+                "DELETE FROM auth_sessions WHERE expires_at <= %s",
                 (now,),
             )
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO auth_sessions (
+                INSERT INTO auth_sessions (
                     session_hash, payload_json, authenticated, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (session_hash) DO UPDATE SET
+                    payload_json = EXCLUDED.payload_json,
+                    authenticated = EXCLUDED.authenticated,
+                    created_at = EXCLUDED.created_at,
+                    expires_at = EXCLUDED.expires_at
                 """,
                 (session_hash, serialized, authenticated, now, expires_at),
             )
@@ -193,7 +353,7 @@ class SIEMStore:
         session_hash = self._auth_session_hash(session_token)
         with self._lock:
             self._conn.execute(
-                "DELETE FROM auth_sessions WHERE session_hash = ?",
+                "DELETE FROM auth_sessions WHERE session_hash = %s",
                 (session_hash,),
             )
             self._conn.commit()
@@ -202,7 +362,7 @@ class SIEMStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT payload_json FROM auth_sessions "
-                "WHERE authenticated = 1 AND expires_at > ?",
+                "WHERE authenticated = 1 AND expires_at > %s",
                 (time.time(),),
             ).fetchall()
         valid_roles = {"tier1", "tier2", "tier3"}
@@ -217,37 +377,53 @@ class SIEMStore:
         return total
 
     def database_integrity(self) -> str:
+        """PostgreSQL liveness + schema probe; returns 'ok' when the tables exist."""
         now = time.monotonic()
         with self._lock:
             if now - self._last_integrity_check_at < 300:
                 return self._integrity_result
-            row = self._conn.execute("PRAGMA quick_check").fetchone()
-            self._integrity_result = str(row[0]) if row else "unknown"
+            try:
+                row = self._conn.execute(
+                    "SELECT to_regclass('public.decisions') IS NOT NULL AS ok"
+                ).fetchone()
+                self._integrity_result = "ok" if row and row["ok"] else "unknown"
+            except psycopg2.Error:
+                self._integrity_result = "error"
             self._last_integrity_check_at = now
             return self._integrity_result
 
     def create_backup(self, destination: Path) -> Path:
-        """Create and verify an atomic SQLite snapshot, including WAL-backed data."""
+        """Create a verified pg_dump (plain-format) snapshot of the live database."""
         target = Path(destination)
-        if target.resolve() == self.db_path.resolve():
-            raise ValueError("Backup destination must differ from the live database.")
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         try:
-            backup = sqlite3.connect(str(temporary))
-            try:
-                with self._lock:
-                    self._conn.backup(backup)
-            finally:
-                backup.close()
-
-            verification = sqlite3.connect(str(temporary))
-            try:
-                row = verification.execute("PRAGMA quick_check").fetchone()
-            finally:
-                verification.close()
-            if not row or str(row[0]).lower() != "ok":
-                raise sqlite3.DatabaseError("SQLite backup failed its quick_check.")
+            pg_dump = _find_pg_tool("pg_dump")
+            cmd = [
+                pg_dump,
+                "--host", str(self._conn_kwargs["host"]),
+                "--port", str(self._conn_kwargs["port"]),
+                "--username", str(self._conn_kwargs["user"]),
+                "--dbname", str(self._conn_kwargs["dbname"]),
+                "--format", "plain",
+                "--no-owner",
+                "--file", str(temporary),
+            ]
+            env = dict(os.environ)
+            if self._conn_kwargs.get("password") is not None:
+                env["PGPASSWORD"] = str(self._conn_kwargs["password"])
+            else:
+                env.pop("PGPASSWORD", None)
+            result = subprocess.run(
+                cmd, env=env, capture_output=True, text=True, timeout=600, check=False
+            )
+            if result.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
+                raise psycopg2.Error(
+                    f"pg_dump failed: {result.stderr.strip()[:500]}"
+                )
+            head = temporary.read_text(encoding="utf-8", errors="replace")[:2048]
+            if "PostgreSQL database dump" not in head:
+                raise psycopg2.Error("PostgreSQL backup failed its content check.")
             os.replace(temporary, target)
             return target
         finally:
@@ -269,7 +445,8 @@ class SIEMStore:
             """
             INSERT INTO event_logs (
                 created_at, category, level, source, event_type, flow_id, message, details_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (
                 created_at,
@@ -282,7 +459,7 @@ class SIEMStore:
                 json.dumps(details, default=str),
             ),
         )
-        return int(cur.lastrowid)
+        return int(cur.fetchone()["id"])
 
     def save_system_log(
         self,
@@ -313,23 +490,23 @@ class SIEMStore:
             return 0
         self.prune_expired_logs()
         now = time.time()
-        saved = 0
-        with self._lock:
-            for line in lines:
-                raw_line = line.strip()
-                if not raw_line:
-                    continue
-                try:
-                    event = json.loads(raw_line)
-                    if not isinstance(event, dict):
-                        event = {"value": event}
-                except json.JSONDecodeError:
-                    event = {"raw_line": raw_line}
-                event_type = str(event.get("event_type") or "unparsed")
-                alert = event.get("alert") if isinstance(event.get("alert"), dict) else {}
-                message = str(alert.get("signature") or f"Suricata {event_type} event")
-                level = "WARNING" if event_type in {"alert", "drop"} else "INFO"
-                self._insert_event_log_locked(
+        rows: List[Tuple[Any, ...]] = []
+        for line in lines:
+            raw_line = line.strip()
+            if not raw_line:
+                continue
+            try:
+                event = json.loads(raw_line)
+                if not isinstance(event, dict):
+                    event = {"value": event}
+            except json.JSONDecodeError:
+                event = {"raw_line": raw_line}
+            event_type = str(event.get("event_type") or "unparsed")
+            alert = event.get("alert") if isinstance(event.get("alert"), dict) else {}
+            message = str(alert.get("signature") or f"Suricata {event_type} event")
+            level = "WARNING" if event_type in {"alert", "drop"} else "INFO"
+            rows.append(
+                (
                     now,
                     "network",
                     level,
@@ -337,45 +514,80 @@ class SIEMStore:
                     event_type,
                     message,
                     str(event.get("flow_id")) if event.get("flow_id") is not None else None,
-                    event,
+                    json.dumps(event, default=str),
                 )
-                saved += 1
+            )
+        if not rows:
+            return 0
+        with self._lock:
+            cur = self._conn.cursor()
+            execute_values(
+                cur,
+                """
+                INSERT INTO event_logs (
+                    created_at, category, level, source, event_type, flow_id, message, details_json
+                ) VALUES %s
+                """,
+                rows,
+            )
             self._conn.commit()
-        return saved
+        return len(rows)
+
+    _DECISIONS_COLUMNS = (
+        "decision_id, flow_id, timestamp, src_ip, dst_ip, src_port, dst_port, "
+        "proto, final_verdict, severity, risk_score, canonical_attack_class, "
+        "recommended_action, conflict_resolved, occurrence_count, fusion_ms, "
+        "payload_json, created_at"
+    )
+
+    _DECISIONS_UPSET = (
+        "ON CONFLICT (decision_id) DO UPDATE SET "
+        "flow_id = EXCLUDED.flow_id, timestamp = EXCLUDED.timestamp, "
+        "src_ip = EXCLUDED.src_ip, dst_ip = EXCLUDED.dst_ip, "
+        "src_port = EXCLUDED.src_port, dst_port = EXCLUDED.dst_port, "
+        "proto = EXCLUDED.proto, final_verdict = EXCLUDED.final_verdict, "
+        "severity = EXCLUDED.severity, risk_score = EXCLUDED.risk_score, "
+        "canonical_attack_class = EXCLUDED.canonical_attack_class, "
+        "recommended_action = EXCLUDED.recommended_action, "
+        "conflict_resolved = EXCLUDED.conflict_resolved, "
+        "occurrence_count = EXCLUDED.occurrence_count, "
+        "fusion_ms = EXCLUDED.fusion_ms, payload_json = EXCLUDED.payload_json, "
+        "created_at = EXCLUDED.created_at"
+    )
+
+    def _decision_row(self, decision: Dict[str, Any], now: float) -> Tuple[Any, ...]:
+        return (
+            decision.get("decision_id"),
+            decision.get("flow_id"),
+            decision.get("timestamp"),
+            decision.get("src_ip"),
+            decision.get("dst_ip"),
+            decision.get("src_port"),
+            decision.get("dst_port"),
+            decision.get("proto"),
+            decision.get("final_verdict"),
+            decision.get("severity"),
+            float(decision.get("risk_score", 0.0) or 0.0),
+            decision.get("canonical_attack_class"),
+            decision.get("recommended_action"),
+            1 if decision.get("conflict_resolved") else 0,
+            int(decision.get("occurrence_count", 1) or 1),
+            float(decision.get("fusion_ms", 0.0) or 0.0),
+            json.dumps(decision, default=str),
+            now,
+        )
 
     def save_decision(self, decision: Dict[str, Any]) -> None:
         self.prune_expired_logs()
         now = time.time()
         with self._lock:
             self._conn.execute(
-                """
-                INSERT OR REPLACE INTO decisions (
-                    decision_id, flow_id, timestamp, src_ip, dst_ip, src_port, dst_port,
-                    proto, final_verdict, severity, risk_score, canonical_attack_class,
-                    recommended_action, conflict_resolved, occurrence_count, fusion_ms,
-                    payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                f"""
+                INSERT INTO decisions ({self._DECISIONS_COLUMNS})
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                {self._DECISIONS_UPSET}
                 """,
-                (
-                    decision.get("decision_id"),
-                    decision.get("flow_id"),
-                    decision.get("timestamp"),
-                    decision.get("src_ip"),
-                    decision.get("dst_ip"),
-                    decision.get("src_port"),
-                    decision.get("dst_port"),
-                    decision.get("proto"),
-                    decision.get("final_verdict"),
-                    decision.get("severity"),
-                    float(decision.get("risk_score", 0.0) or 0.0),
-                    decision.get("canonical_attack_class"),
-                    decision.get("recommended_action"),
-                    1 if decision.get("conflict_resolved") else 0,
-                    int(decision.get("occurrence_count", 1) or 1),
-                    float(decision.get("fusion_ms", 0.0) or 0.0),
-                    json.dumps(decision, default=str),
-                    now,
-                ),
+                self._decision_row(decision, now),
             )
             self._conn.commit()
 
@@ -384,40 +596,19 @@ class SIEMStore:
             return
         self.prune_expired_logs()
         now = time.time()
-        rows = [
-            (
-                d.get("decision_id"),
-                d.get("flow_id"),
-                d.get("timestamp"),
-                d.get("src_ip"),
-                d.get("dst_ip"),
-                d.get("src_port"),
-                d.get("dst_port"),
-                d.get("proto"),
-                d.get("final_verdict"),
-                d.get("severity"),
-                float(d.get("risk_score", 0.0) or 0.0),
-                d.get("canonical_attack_class"),
-                d.get("recommended_action"),
-                1 if d.get("conflict_resolved") else 0,
-                int(d.get("occurrence_count", 1) or 1),
-                float(d.get("fusion_ms", 0.0) or 0.0),
-                json.dumps(d, default=str),
-                now,
-            )
-            for d in decisions
-        ]
+        rows = [self._decision_row(d, now) for d in decisions]
         with self._lock:
-            self._conn.executemany(
-                """
-                INSERT OR REPLACE INTO decisions (
-                    decision_id, flow_id, timestamp, src_ip, dst_ip, src_port, dst_port,
-                    proto, final_verdict, severity, risk_score, canonical_attack_class,
-                    recommended_action, conflict_resolved, occurrence_count, fusion_ms,
-                    payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            cur = self._conn.cursor()
+            execute_values(
+                cur,
+                f"""
+                INSERT INTO decisions ({self._DECISIONS_COLUMNS})
+                VALUES %s
+                {self._DECISIONS_UPSET}
                 """,
                 rows,
+                template=None,
+                page_size=64,
             )
             self._conn.commit()
 
@@ -436,13 +627,21 @@ class SIEMStore:
             for b in bundles
         ]
         with self._lock:
-            self._conn.executemany(
+            cur = self._conn.cursor()
+            execute_values(
+                cur,
                 """
-                INSERT OR REPLACE INTO xai_bundles (
+                INSERT INTO xai_bundles (
                     decision_id, flow_id, xai_ms, bundle_json, created_at
-                ) VALUES (?, ?, ?, ?, ?)
+                ) VALUES %s
+                ON CONFLICT (decision_id) DO UPDATE SET
+                    flow_id = EXCLUDED.flow_id,
+                    xai_ms = EXCLUDED.xai_ms,
+                    bundle_json = EXCLUDED.bundle_json,
+                    created_at = EXCLUDED.created_at
                 """,
                 rows,
+                page_size=64,
             )
             self._conn.commit()
 
@@ -451,9 +650,14 @@ class SIEMStore:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO xai_bundles (
+                INSERT INTO xai_bundles (
                     decision_id, flow_id, xai_ms, bundle_json, created_at
-                ) VALUES (?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (decision_id) DO UPDATE SET
+                    flow_id = EXCLUDED.flow_id,
+                    xai_ms = EXCLUDED.xai_ms,
+                    bundle_json = EXCLUDED.bundle_json,
+                    created_at = EXCLUDED.created_at
                 """,
                 (
                     bundle.get("decision_id"),
@@ -479,18 +683,18 @@ class SIEMStore:
         if threats_only:
             clauses.append("UPPER(final_verdict) != 'BENIGN'")
         if severity:
-            clauses.append("UPPER(severity) = UPPER(?)")
+            clauses.append("UPPER(severity) = UPPER(%s)")
             params.append(severity.strip())
         if verdict:
-            clauses.append("UPPER(final_verdict) = UPPER(?)")
+            clauses.append("UPPER(final_verdict) = UPPER(%s)")
             params.append(verdict.strip())
         if proto:
-            clauses.append("UPPER(proto) = UPPER(?)")
+            clauses.append("UPPER(proto) = UPPER(%s)")
             params.append(proto.strip())
         if search:
             like = f"%{search.strip()}%"
             clauses.append(
-                "(src_ip LIKE ? OR dst_ip LIKE ? OR canonical_attack_class LIKE ? OR final_verdict LIKE ?)"
+                "(src_ip LIKE %s OR dst_ip LIKE %s OR canonical_attack_class LIKE %s OR final_verdict LIKE %s)"
             )
             params.extend([like, like, like, like])
 
@@ -501,7 +705,7 @@ class SIEMStore:
             LEFT JOIN xai_bundles x ON d.decision_id = x.decision_id
             {where_sql}
             ORDER BY d.created_at DESC
-            LIMIT ?
+            LIMIT %s
         """
         params.append(max(1, min(500, int(limit))))
 
@@ -539,13 +743,13 @@ class SIEMStore:
 
         with self._lock:
             d_row = self._conn.execute(
-                "SELECT payload_json FROM decisions WHERE decision_id = ?",
+                "SELECT payload_json FROM decisions WHERE decision_id = %s",
                 (decision_id,),
             ).fetchone()
             if d_row is None:
                 return None
             x_row = self._conn.execute(
-                "SELECT bundle_json FROM xai_bundles WHERE decision_id = ?",
+                "SELECT bundle_json FROM xai_bundles WHERE decision_id = %s",
                 (decision_id,),
             ).fetchone()
 
@@ -574,18 +778,20 @@ class SIEMStore:
             normalized_category = category.strip().lower()
             if normalized_category not in {"decision", "network", "system"}:
                 raise ValueError("category must be decision, network, or system.")
-            clauses.append("category = ?")
+            clauses.append("category = %s")
             params.append(normalized_category)
         if level:
-            clauses.append("UPPER(level) = UPPER(?)")
+            clauses.append("UPPER(level) = UPPER(%s)")
             params.append(level.strip())
         if search and search.strip():
             like = f"%{search.strip()}%"
             clauses.append(
-                "(source LIKE ? OR event_type LIKE ? OR message LIKE ? OR flow_id LIKE ? OR details_json LIKE ?)"
+                "(source LIKE %s OR event_type LIKE %s OR message LIKE %s OR flow_id LIKE %s OR details_json LIKE %s)"
             )
             params.extend([like, like, like, like, like])
         return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    _ALL_LOGS_VIEW = "v_all_logs"
 
     def list_logs(
         self,
@@ -599,67 +805,15 @@ class SIEMStore:
         where_sql, filter_params = self._logs_filter(category, level, search)
         with self._lock:
             total = int(self._conn.execute(
-                f"""
-                WITH all_logs AS (
-                    SELECT
-                        'decision:' || d.decision_id AS log_id,
-                        d.created_at,
-                        'decision' AS category,
-                        d.severity AS level,
-                        'decision_fusion' AS source,
-                        d.final_verdict AS event_type,
-                        d.flow_id AS flow_id,
-                        d.canonical_attack_class AS message,
-                        d.payload_json AS details_json
-                    FROM decisions d
-                    UNION ALL
-                    SELECT
-                        'event:' || e.id AS log_id,
-                        e.created_at,
-                        e.category,
-                        e.level,
-                        e.source,
-                        e.event_type,
-                        e.flow_id,
-                        e.message,
-                        e.details_json
-                    FROM event_logs e
-                )
-                SELECT COUNT(*) FROM all_logs {where_sql}
-                """,
+                f"SELECT COUNT(*) FROM {self._ALL_LOGS_VIEW} {where_sql}",
                 filter_params,
             ).fetchone()[0])
             rows = self._conn.execute(
                 f"""
-                WITH all_logs AS (
-                    SELECT
-                        'decision:' || d.decision_id AS log_id,
-                        d.created_at,
-                        'decision' AS category,
-                        d.severity AS level,
-                        'decision_fusion' AS source,
-                        d.final_verdict AS event_type,
-                        d.flow_id AS flow_id,
-                        d.canonical_attack_class AS message,
-                        d.payload_json AS details_json
-                    FROM decisions d
-                    UNION ALL
-                    SELECT
-                        'event:' || e.id AS log_id,
-                        e.created_at,
-                        e.category,
-                        e.level,
-                        e.source,
-                        e.event_type,
-                        e.flow_id,
-                        e.message,
-                        e.details_json
-                    FROM event_logs e
-                )
                 SELECT log_id, created_at, category, level, source, event_type, flow_id, message, details_json
-                FROM all_logs {where_sql}
+                FROM {self._ALL_LOGS_VIEW} {where_sql}
                 ORDER BY created_at DESC, log_id DESC
-                LIMIT ? OFFSET ?
+                LIMIT %s OFFSET %s
                 """,
                 filter_params + [max(1, min(200, int(limit))), max(0, int(offset))],
             ).fetchall()
@@ -674,7 +828,7 @@ class SIEMStore:
             ai_by_flow: Dict[int, Tuple[str, str]] = {}
             if flow_ids:
                 unique_fids = list(dict.fromkeys(flow_ids))
-                placeholders = ",".join("?" for _ in unique_fids)
+                placeholders = ",".join("%s" for _ in unique_fids)
                 d_rows = self._conn.execute(
                     f"SELECT flow_id, final_verdict, canonical_attack_class FROM decisions WHERE flow_id IN ({placeholders})",
                     unique_fids,
@@ -739,7 +893,7 @@ class SIEMStore:
             with self._lock:
                 row = self._conn.execute(
                     "SELECT payload_json, created_at, severity, final_verdict, flow_id, canonical_attack_class "
-                    "FROM decisions WHERE decision_id = ?",
+                    "FROM decisions WHERE decision_id = %s",
                     (identifier,),
                 ).fetchone()
             if row is None:
@@ -759,7 +913,7 @@ class SIEMStore:
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM event_logs WHERE id = ?",
+                "SELECT * FROM event_logs WHERE id = %s",
                 (int(identifier),),
             ).fetchone()
         if row is None:
@@ -795,10 +949,12 @@ class SIEMStore:
                 INSERT INTO enforced_rules (
                     decision_id, sid, src_ip, rule_text, platform, status,
                     approved_by_role, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s)
+                RETURNING id
                 """,
                 (decision_id, sid, src_ip, rule_text, platform, approved_by_role, now, expires_at),
             )
+            rule_id = int(cur.fetchone()["id"])
             self._insert_event_log_locked(
                 now,
                 "system",
@@ -807,10 +963,9 @@ class SIEMStore:
                 "rule_created",
                 f"IPS rule SID {sid} created for decision {decision_id}.",
                 None,
-                {"rule_id": int(cur.lastrowid), "decision_id": decision_id, "src_ip": src_ip},
+                {"rule_id": rule_id, "decision_id": decision_id, "src_ip": src_ip},
             )
             self._conn.commit()
-            rule_id = int(cur.lastrowid)
         return {
             "id": rule_id,
             "decision_id": decision_id,
@@ -828,7 +983,7 @@ class SIEMStore:
         now = time.time()
         with self._lock:
             self._conn.execute(
-                "UPDATE enforced_rules SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND expires_at <= ?",
+                "UPDATE enforced_rules SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND expires_at <= %s",
                 (now,),
             )
             self._conn.commit()
@@ -843,11 +998,13 @@ class SIEMStore:
     def revoke_rule(self, rule_id: int) -> Optional[Dict[str, Any]]:
         self.prune_expired_logs()
         with self._lock:
-            row = self._conn.execute("SELECT * FROM enforced_rules WHERE id = ?", (int(rule_id),)).fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM enforced_rules WHERE id = %s", (int(rule_id),)
+            ).fetchone()
             if row is None:
                 return None
             self._conn.execute(
-                "UPDATE enforced_rules SET status = 'REVOKED' WHERE id = ?",
+                "UPDATE enforced_rules SET status = 'REVOKED' WHERE id = %s",
                 (int(rule_id),),
             )
             self._insert_event_log_locked(
@@ -861,7 +1018,9 @@ class SIEMStore:
                 {"rule_id": int(rule_id), "decision_id": row["decision_id"], "src_ip": row["src_ip"]},
             )
             self._conn.commit()
-            row = self._conn.execute("SELECT * FROM enforced_rules WHERE id = ?", (int(rule_id),)).fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM enforced_rules WHERE id = %s", (int(rule_id),)
+            ).fetchone()
         return dict(row) if row else None
 
     def save_feedback(
@@ -878,12 +1037,13 @@ class SIEMStore:
             cur = self._conn.execute(
                 """
                 INSERT INTO analyst_feedback (decision_id, flow_id, label, analyst_role, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (decision_id, flow_id, label, analyst_role, notes, now),
             )
+            fb_id = int(cur.fetchone()["id"])
             self._conn.commit()
-            fb_id = int(cur.lastrowid)
             self._insert_event_log_locked(
                 now,
                 "system",
@@ -908,7 +1068,7 @@ class SIEMStore:
     def list_feedback(self, limit: int = 100) -> List[Dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM analyst_feedback ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM analyst_feedback ORDER BY created_at DESC LIMIT %s",
                 (int(limit),),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -935,7 +1095,7 @@ class SIEMStore:
                 "SELECT COUNT(*) FROM decisions WHERE conflict_resolved = 1"
             ).fetchone()[0]
             active_rules = self._conn.execute(
-                "SELECT COUNT(*) FROM enforced_rules WHERE status = 'ACTIVE' AND expires_at > ?",
+                "SELECT COUNT(*) FROM enforced_rules WHERE status = 'ACTIVE' AND expires_at > %s",
                 (now,),
             ).fetchone()[0]
             feedback_cnt = self._conn.execute("SELECT COUNT(*) FROM analyst_feedback").fetchone()[0]
@@ -951,7 +1111,7 @@ class SIEMStore:
                     COALESCE(SUM(CASE WHEN final_verdict = 'ZERO_DAY_SUSPECT' THEN 1 ELSE 0 END), 0) AS anomaly_reviews,
                     COALESCE(AVG(CASE WHEN fusion_ms >= 0 AND fusion_ms < 5000 THEN fusion_ms END), 0.0) AS avg_fusion_ms
                 FROM decisions
-                WHERE created_at >= ?
+                WHERE created_at >= %s
                 """,
                 (since_24h,),
             ).fetchone()
@@ -1023,7 +1183,7 @@ class SIEMStore:
         """Compute multi-chart & multi-table SIEM analytics from stored decisions."""
         now = time.time()
         cutoff = (now - int(since_seconds)) if since_seconds is not None else 0.0
-        time_clause = "created_at >= ?"
+        time_clause = "created_at >= %s"
         with self._lock:
             sev_rows = self._conn.execute(
                 f"SELECT severity, COUNT(*) AS cnt FROM decisions WHERE {time_clause} GROUP BY severity",
@@ -1119,7 +1279,7 @@ class SIEMStore:
                 (cutoff,),
             ).fetchall()
             active_rules_cnt = self._conn.execute(
-                "SELECT COUNT(*) FROM enforced_rules WHERE status = 'ACTIVE' AND expires_at > ?",
+                "SELECT COUNT(*) FROM enforced_rules WHERE status = 'ACTIVE' AND expires_at > %s",
                 (now,),
             ).fetchone()[0]
             mitre_rows = self._conn.execute(
@@ -1304,7 +1464,7 @@ class SIEMStore:
                 FROM analyst_feedback f
                 LEFT JOIN decisions d ON f.decision_id = d.decision_id
                 ORDER BY f.created_at DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (int(limit),),
             ).fetchall()
@@ -1367,7 +1527,7 @@ class SIEMStore:
         clauses: List[str] = []
         params: List[Any] = []
         if since_seconds is not None:
-            clauses.append("d.created_at >= ?")
+            clauses.append("d.created_at >= %s")
             params.append(time.time() - int(since_seconds))
 
         if base_expr and base_expr != "*":
@@ -1396,27 +1556,27 @@ class SIEMStore:
                         except ValueError:
                             clauses.append("1 = 0")
                             continue
-                        clauses.append(f"{col_name} {op} ?")
+                        clauses.append(f"{col_name} {op} %s")
                         params.append(num_val)
                     else:
                         if "*" in raw_val:
                             like_val = raw_val.replace("*", "%")
                             sql_op = "NOT LIKE" if op == "!=" else "LIKE"
-                            clauses.append(f"UPPER(COALESCE({col_name}, '')) {sql_op} UPPER(?)")
+                            clauses.append(f"UPPER(COALESCE({col_name}, '')) {sql_op} UPPER(%s)")
                             params.append(like_val)
                         elif op == "!=":
-                            clauses.append(f"UPPER(COALESCE({col_name}, '')) != UPPER(?)")
+                            clauses.append(f"UPPER(COALESCE({col_name}, '')) != UPPER(%s)")
                             params.append(raw_val)
                         else:
-                            clauses.append(f"UPPER(COALESCE({col_name}, '')) = UPPER(?)")
+                            clauses.append(f"UPPER(COALESCE({col_name}, '')) = UPPER(%s)")
                             params.append(raw_val)
                 else:
                     clean_tok = tok.strip("\"'")
                     if clean_tok:
                         like = f"%{clean_tok}%"
                         clauses.append(
-                            "(src_ip LIKE ? OR dst_ip LIKE ? OR canonical_attack_class LIKE ? "
-                            "OR final_verdict LIKE ? OR recommended_action LIKE ?)"
+                            "(src_ip LIKE %s OR dst_ip LIKE %s OR canonical_attack_class LIKE %s "
+                            "OR final_verdict LIKE %s OR recommended_action LIKE %s)"
                         )
                         params.extend([like, like, like, like, like])
 
@@ -1428,7 +1588,7 @@ class SIEMStore:
             LEFT JOIN xai_bundles x ON d.decision_id = x.decision_id
             {where_sql}
             ORDER BY d.created_at DESC
-            LIMIT ?
+            LIMIT %s
         """
         with self._lock:
             total_matched = int(
@@ -1593,4 +1753,7 @@ class SIEMStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                self._conn.close()
+            except (psycopg2.Error, AttributeError):
+                pass

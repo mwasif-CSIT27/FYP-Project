@@ -36,7 +36,7 @@ class SafeIPSEnforcer:
         suricata_engine: Optional[SuricataEngine] = None,
     ) -> None:
         self.config = config or DashboardConfig()
-        self.store = store or SIEMStore(self.config.db_path)
+        self.store = store or SIEMStore.from_config(self.config)
         self.suricata_engine = suricata_engine or SuricataEngine()
 
     def _validate_target_ip(self, raw_ip: Any) -> str:

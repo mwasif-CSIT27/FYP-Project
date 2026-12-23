@@ -23,7 +23,7 @@ _PIPELINE_DIR = Path(__file__).resolve().parent.parent
 if str(_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_PIPELINE_DIR))
 
-from config import ATTACK_ML_CLASS_IDS, ATTACK_ML_CLASS_NAMES, CLASS_NAMES, DATA_DIR, MODELS_DIR
+from nidps_pipeline.config import ATTACK_ML_CLASS_IDS, ATTACK_ML_CLASS_NAMES, CLASS_NAMES, DATA_DIR, MODELS_DIR
 from predictor import NIDPSPipeline
 
 

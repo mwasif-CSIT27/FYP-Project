@@ -17,13 +17,13 @@ class FusionConfig:
     consumer_group: str = os.environ.get("NIDPS_FUSION_GROUP", "nidps-fusion-workers")
     alert_consumer_group: str = os.environ.get("NIDPS_FUSION_ALERT_GROUP", "nidps-fusion-alerts")
     consumer_name: str = os.environ.get("NIDPS_FUSION_CONSUMER", "fusion-worker-1")
-    batch_size: int = 64
-    block_ms: int = 25
-    ml_high_conf_threshold: float = 0.85
-    allow_auto_drop_on_dual_confirm: bool = False
-    dedup_window_s: float = 10.0
-    dedup_maxsize: int = 20_000
-    publish_benign_to_output: bool = True
+    batch_size: int = int(os.environ.get("NIDPS_FUSION_BATCH_SIZE","64"))
+    block_ms: int = int(os.environ.get("NIDPS_BLOCK_MS","25"))
+    ml_high_conf_threshold: float = float(os.environ.get("NIDPS_ML_CONF_THRESH","0.85"))
+    allow_auto_drop_on_dual_confirm: bool = os.environ.get("NIDPS_AUTO_DROP","False").lower() in {"1","true","yes"}
+    dedup_window_s: float = float(os.environ.get("NIDPS_DEDUP_WINDOW_S","10.0"))
+    dedup_maxsize: int = int(os.environ.get("NIDPS_DEDUP_MAXSIZE","20000"))
+    publish_benign_to_output: bool = os.environ.get("NIDPS_PUBLISH_BENIGN","True").lower() in {"1","true","yes"}
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:

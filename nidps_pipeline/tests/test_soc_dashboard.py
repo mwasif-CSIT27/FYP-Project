@@ -1,20 +1,73 @@
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import fakeredis
+import psycopg2
 from fastapi.testclient import TestClient
 
 _PIPELINE_DIR = Path(__file__).resolve().parent.parent
+_REPO_ROOT = _PIPELINE_DIR.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_PIPELINE_DIR))
 
+# The DashboardConfig dataclass reads NIDPS_* environment variables at class
+# definition (import) time for its field defaults.  Sanitize the environment
+# BEFORE importing the package so leaked live/CI settings (e.g.
+# NIDPS_ALLOW_UNAUTHENTICATED_LOCAL_ACTIONS=true, NIDPS_LAST_RESTORE_TEST_AT)
+# never become the defaults a test relies on.
+_PG_KEYS = {
+    "NIDPS_DB_HOST",
+    "NIDPS_DB_PORT",
+    "NIDPS_DB_NAME",
+    "NIDPS_DB_USER",
+    "NIDPS_DB_PASSWORD",
+}
+
+
+def _load_pg_env(path: Path) -> None:
+    """Load ONLY the PostgreSQL connection vars from `.env` (never the rest of
+    the live configuration), so the local credentials apply when running tests
+    directly while the test environment stays otherwise deterministic."""
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        if name not in _PG_KEYS or name in os.environ:
+            continue
+        os.environ[name] = value.strip().strip('"').strip("'")
+
+
+def _sanitize_test_env() -> None:
+    """Drop live/leaked NIDPS configuration from the environment so the test
+    process is deterministic regardless of how it was launched.
+
+    Only the PostgreSQL connection vars may come from `.env` (the local
+    credentials needed to reach the scratch databases); everything else
+    (auth flags, backup dirs, restore timestamps, model reports) must come
+    from the test itself, never from a parent shell or the live config."""
+    for name in list(os.environ):
+        if name.startswith("NIDPS_") and name not in _PG_KEYS:
+            del os.environ[name]
+    _load_pg_env(_REPO_ROOT / ".env")
+
+
+_sanitize_test_env()
+
 from ingestion import IngestionConfig, RedisStreamBroker
-from config import ATTACK_ML_CLASS_NAMES
+from nidps_pipeline.config import ATTACK_ML_CLASS_NAMES
 from predictor import NIDPSPipeline
 from soc_dashboard import (
     DashboardConfig,
@@ -27,6 +80,37 @@ from soc_dashboard.backup import create_scheduled_backup
 from suricata_layer import SuricataConfig, SuricataEngine
 
 
+_SCRATCH_SEQ = 0
+
+
+@contextmanager
+def _scratch_pg_database():
+    """Create a disposable PostgreSQL database, yield its name, and drop it on exit."""
+    global _SCRATCH_SEQ
+    _SCRATCH_SEQ += 1
+    cfg = DashboardConfig()
+    admin = psycopg2.connect(
+        host=cfg.db_host,
+        port=int(cfg.db_port),
+        dbname="postgres",
+        user=cfg.db_user,
+        password=cfg.db_password,
+        connect_timeout=10,
+    )
+    try:
+        admin.autocommit = True
+        dbname = f"nidps_test_{os.getpid()}_{_SCRATCH_SEQ}"
+        with admin.cursor() as cur:
+            cur.execute('DROP DATABASE IF EXISTS "%s"' % dbname)
+            cur.execute('CREATE DATABASE "%s"' % dbname)
+        yield dbname
+    finally:
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            cur.execute('DROP DATABASE IF EXISTS "%s"' % dbname)
+        admin.close()
+
+
 class TestSOCDashboard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -36,12 +120,14 @@ class TestSOCDashboard(unittest.TestCase):
         self.shared_pipeline.reset_window_state()
         self.tmpdir = tempfile.TemporaryDirectory()
         tmp = Path(self.tmpdir.name)
-        self.db_path = tmp / "test_siem.db"
         self.rules_path = tmp / "ml_dynamic.rules"
         self.rules_path.write_text("# test dynamic rules\n", encoding="utf-8")
 
+        self._pg_db_cm = _scratch_pg_database()
+        self.scratch_db = self._pg_db_cm.__enter__()
+
         self.dash_cfg = DashboardConfig(
-            db_path=self.db_path,
+            db_name=self.scratch_db,
             validate_suricata_on_approve=False,
             allow_unauthenticated_local_actions=True,
             log_retention_days=30,
@@ -63,11 +149,16 @@ class TestSOCDashboard(unittest.TestCase):
 
     def tearDown(self):
         self.orch.store.close()
+        if self.scratch_db is not None:
+            try:
+                self._pg_db_cm.__exit__(None, None, None)
+            finally:
+                self._pg_db_cm = None
         self.tmpdir.cleanup()
 
     def test_remote_dashboard_bind_is_rejected_without_auth(self):
         with self.assertRaisesRegex(ValueError, "Remote dashboard binding is disabled"):
-            DashboardConfig(host="0.0.0.0", db_path=self.db_path)
+            DashboardConfig(host="0.0.0.0")
 
     def test_production_configuration_requires_encrypted_oidc_and_service_credentials(self):
         production_values = {
@@ -77,7 +168,10 @@ class TestSOCDashboard(unittest.TestCase):
             "entra_client_id": "test-client-id",
             "entra_client_secret": "test-client-secret",
             "ingest_token": "x" * 32,
-            "db_path": self.db_path,
+            "db_host": "db.internal",
+            "db_name": "nidps_prod",
+            "db_user": "svc_nidps",
+            "allow_unauthenticated_local_actions": False,
         }
         config = DashboardConfig(**production_values)
         self.assertTrue(config.production_mode)
@@ -88,206 +182,211 @@ class TestSOCDashboard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NIDPS_INGEST_TOKEN"):
             DashboardConfig(**invalid_values)
 
+        # Legacy file-based database targets (the old SQLite path) are rejected.
         invalid_values = dict(production_values)
-        invalid_values["db_path"] = Path(__file__).resolve().parents[1] / "source-data.db"
-        with self.assertRaisesRegex(ValueError, "outside the source repository"):
+        invalid_values["db_name"] = Path(self.tmpdir.name) / "siem.db"
+        with self.assertRaisesRegex(ValueError, "PostgreSQL host/database name"):
             DashboardConfig(**invalid_values)
 
     def test_production_requests_enforce_session_csrf_roles_and_service_token(self):
-        cfg = DashboardConfig(
-            environment="production",
-            public_base_url="https://soc.example.test",
-            entra_tenant_id="123e4567-e89b-12d3-a456-426614174000",
-            entra_client_id="test-client-id",
-            entra_client_secret="test-client-secret",
-            ingest_token="x" * 32,
-            db_path=self.db_path,
-        )
-        production_ingestion = IngestionConfig(
-            backend="redis",
-            redis_url="redis://nidps:test-password@127.0.0.1:6379/0",
-        )
-        production_orch = PipelineOrchestrator(
-            dashboard_config=cfg,
-            ingestion_config=production_ingestion,
-            broker=self.broker,
-            pipeline_with_xai=self.shared_pipeline,
-            suricata_engine=self.sur_engine,
-        )
-        production_app = create_app(production_orch, enable_live_tail=False)
-        client = TestClient(
-            production_app,
-            base_url=cfg.public_base_url,
-            follow_redirects=False,
-            client=("127.0.0.1", 54321),
-        )
-        try:
-            self.assertEqual(client.get("/").status_code, 303)
-            self.assertEqual(client.get("/api/alerts").status_code, 401)
-
-            session_token = "server-side-tier1-session"
-            csrf_token = "session-csrf-token"
-            production_orch.store.save_auth_session(
-                session_token,
-                {
-                    "user": {"sub": "analyst-1", "name": "Analyst", "role": "tier1"},
-                    "csrf_token": csrf_token,
-                },
-                time.time() + 3600,
+        with _scratch_pg_database() as dbname:
+            cfg = DashboardConfig(
+                environment="production",
+                public_base_url="https://soc.example.test",
+                entra_tenant_id="123e4567-e89b-12d3-a456-426614174000",
+                entra_client_id="test-client-id",
+                entra_client_secret="test-client-secret",
+                ingest_token="x" * 32,
+                db_host="127.0.0.1",
+                db_name=dbname,
+                db_user=DashboardConfig().db_user,
+                allow_unauthenticated_local_actions=False,
             )
-            client.cookies.set(
-                "__Host-defenseguard_session",
-                session_token,
-                domain="soc.example.test",
-                path="/",
+            production_ingestion = IngestionConfig(
+                backend="redis",
+                redis_url="redis://nidps:test-password@127.0.0.1:6379/0",
             )
-            session_response = client.get("/api/session")
-            self.assertEqual(session_response.status_code, 200)
-            self.assertEqual(session_response.json()["user"]["role"], "tier1")
-
-            denied_csrf = client.post(
-                "/api/rules/999/revoke",
-                headers={"Origin": cfg.public_base_url, "X-CSRF-Token": "wrong"},
+            production_orch = PipelineOrchestrator(
+                dashboard_config=cfg,
+                ingestion_config=production_ingestion,
+                broker=self.broker,
+                pipeline_with_xai=self.shared_pipeline,
+                suricata_engine=self.sur_engine,
             )
-            self.assertEqual(denied_csrf.status_code, 403)
-            denied_role = client.post(
-                "/api/rules/999/revoke",
-                headers={"Origin": cfg.public_base_url, "X-CSRF-Token": csrf_token},
-            )
-            self.assertEqual(denied_role.status_code, 403)
-            denied_escalation = client.post(
-                "/api/alerts/nonexistent/approve",
-                json={"role": "tier3", "ttl_minutes": 30},
-                headers={"Origin": cfg.public_base_url, "X-CSRF-Token": csrf_token},
-            )
-            self.assertEqual(denied_escalation.status_code, 403)
-            system_logs, _ = production_orch.store.list_logs(category="system")
-            self.assertTrue(any(log["event_type"] == "role_action_rejected" for log in system_logs))
-
-            remote_client = TestClient(
+            production_app = create_app(production_orch, enable_live_tail=False)
+            client = TestClient(
                 production_app,
                 base_url=cfg.public_base_url,
                 follow_redirects=False,
-                client=("203.0.113.10", 54323),
+                client=("127.0.0.1", 54321),
             )
-            remote_client.cookies.set(
-                "__Host-defenseguard_session",
-                session_token,
-                domain="soc.example.test",
-                path="/",
-            )
-            remote_health = remote_client.get(
-                "/api/health",
-                headers={"X-Forwarded-Proto": "https"},
-            ).json()
-            remote_tls = next(
-                check for check in remote_health["production_readiness"]["checks"]
-                if check["name"] == "TLS termination"
-            )
-            self.assertEqual(remote_tls["status"], "NOT_VERIFIED")
+            try:
+                self.assertEqual(client.get("/").status_code, 303)
+                self.assertEqual(client.get("/api/alerts").status_code, 401)
 
-            health = client.get("/api/health", headers={"X-Forwarded-Proto": "https"}).json()
-            check_statuses = {
-                check["name"]: check["status"]
-                for check in health["production_readiness"]["checks"]
-            }
-            self.assertEqual(check_statuses["TLS termination"], "PASS")
-            self.assertEqual(check_statuses["Entra role authorization"], "PASS")
-            self.assertEqual(check_statuses["Database backup"], "BLOCKED")
-            self.assertEqual(check_statuses["Disaster recovery restore test"], "BLOCKED")
-            self.assertEqual(check_statuses["Model validation and calibration"], "BLOCKED")
-            self.assertEqual(check_statuses["Single-node availability risk"], "BLOCKED")
-            self.assertEqual(check_statuses["Durable stream broker"], "BLOCKED")
-            self.assertEqual(health["production_readiness"]["status"], "NOT_PRODUCTION_READY")
+                session_token = "server-side-tier1-session"
+                csrf_token = "session-csrf-token"
+                production_orch.store.save_auth_session(
+                    session_token,
+                    {
+                        "user": {"sub": "analyst-1", "name": "Analyst", "role": "tier1"},
+                        "csrf_token": csrf_token,
+                    },
+                    time.time() + 3600,
+                )
+                client.cookies.set(
+                    "__Host-defenseguard_session",
+                    session_token,
+                    domain="soc.example.test",
+                    path="/",
+                )
+                session_response = client.get("/api/session")
+                self.assertEqual(session_response.status_code, 200)
+                self.assertEqual(session_response.json()["user"]["role"], "tier1")
 
-            production_orch.store.delete_auth_session(session_token)
-            production_orch.store.save_decision({
-                "decision_id": "role-approval-test",
-                "src_ip": "185.220.101.44",
-                "dst_port": 80,
-                "proto": "TCP",
-                "final_verdict": "DUAL_CONFIRMED_ATTACK",
-                "canonical_attack_class": "web-attack",
-            })
-            tier2_token = "server-side-tier2-session"
-            tier2_csrf = "tier2-csrf-token"
-            production_orch.store.save_auth_session(
-                tier2_token,
-                {
-                    "user": {"sub": "analyst-2", "name": "Responder", "role": "tier2"},
-                    "csrf_token": tier2_csrf,
-                },
-                time.time() + 3600,
-            )
-            client.cookies.set(
-                "__Host-defenseguard_session",
-                tier2_token,
-                domain="soc.example.test",
-                path="/",
-            )
-            approved = client.post(
-                "/api/alerts/role-approval-test/approve",
-                json={"role": "tier3", "ttl_minutes": 30},
-                headers={"Origin": cfg.public_base_url, "X-CSRF-Token": tier2_csrf},
-            )
-            self.assertEqual(approved.status_code, 200)
-            rule = approved.json()["rule"]
-            self.assertEqual(rule["approved_by_role"], "tier2")
+                denied_csrf = client.post(
+                    "/api/rules/999/revoke",
+                    headers={"Origin": cfg.public_base_url, "X-CSRF-Token": "wrong"},
+                )
+                self.assertEqual(denied_csrf.status_code, 403)
+                denied_role = client.post(
+                    "/api/rules/999/revoke",
+                    headers={"Origin": cfg.public_base_url, "X-CSRF-Token": csrf_token},
+                )
+                self.assertEqual(denied_role.status_code, 403)
+                denied_escalation = client.post(
+                    "/api/alerts/nonexistent/approve",
+                    json={"role": "tier3", "ttl_minutes": 30},
+                    headers={"Origin": cfg.public_base_url, "X-CSRF-Token": csrf_token},
+                )
+                self.assertEqual(denied_escalation.status_code, 403)
+                system_logs, _ = production_orch.store.list_logs(category="system")
+                self.assertTrue(any(log["event_type"] == "role_action_rejected" for log in system_logs))
 
-            production_orch.store.delete_auth_session(tier2_token)
-            tier3_token = "server-side-tier3-session"
-            tier3_csrf = "tier3-csrf-token"
-            production_orch.store.save_auth_session(
-                tier3_token,
-                {
-                    "user": {"sub": "analyst-3", "name": "Administrator", "role": "tier3"},
-                    "csrf_token": tier3_csrf,
-                },
-                time.time() + 3600,
-            )
-            client.cookies.set(
-                "__Host-defenseguard_session",
-                tier3_token,
-                domain="soc.example.test",
-                path="/",
-            )
-            revoked = client.post(
-                f"/api/rules/{rule['id']}/revoke",
-                headers={"Origin": cfg.public_base_url, "X-CSRF-Token": tier3_csrf},
-            )
-            self.assertEqual(revoked.status_code, 200)
+                remote_client = TestClient(
+                    production_app,
+                    base_url=cfg.public_base_url,
+                    follow_redirects=False,
+                    client=("203.0.113.10", 54323),
+                )
+                remote_client.cookies.set(
+                    "__Host-defenseguard_session",
+                    session_token,
+                    domain="soc.example.test",
+                    path="/",
+                )
+                remote_health = remote_client.get(
+                    "/api/health",
+                    headers={"X-Forwarded-Proto": "https"},
+                ).json()
+                remote_tls = next(
+                    check for check in remote_health["production_readiness"]["checks"]
+                    if check["name"] == "TLS termination"
+                )
+                self.assertEqual(remote_tls["status"], "NOT_VERIFIED")
 
-            ingest_client = TestClient(
-                production_app,
-                base_url=cfg.public_base_url,
-                follow_redirects=False,
-                client=("127.0.0.1", 54322),
-            )
-            denied_ingest = ingest_client.post(
-                "/api/ingest/eve",
-                json={"lines": []},
-                headers={"Authorization": "Bearer invalid-token"},
-            )
-            self.assertEqual(denied_ingest.status_code, 401)
-            system_logs, _ = production_orch.store.list_logs(category="system")
-            self.assertTrue(any(log["event_type"] == "service_ingest_rejected" for log in system_logs))
+                health = client.get("/api/health", headers={"X-Forwarded-Proto": "https"}).json()
+                check_statuses = {
+                    check["name"]: check["status"]
+                    for check in health["production_readiness"]["checks"]
+                }
+                self.assertEqual(check_statuses["TLS termination"], "PASS")
+                self.assertEqual(check_statuses["Entra role authorization"], "PASS")
+                self.assertEqual(check_statuses["Database backup"], "BLOCKED")
+                self.assertEqual(check_statuses["Disaster recovery restore test"], "BLOCKED")
+                self.assertEqual(check_statuses["Model validation and calibration"], "BLOCKED")
+                self.assertEqual(check_statuses["Single-node availability risk"], "BLOCKED")
+                self.assertEqual(check_statuses["Durable stream broker"], "BLOCKED")
+                self.assertEqual(health["production_readiness"]["status"], "NOT_PRODUCTION_READY")
 
-            ingest_response = ingest_client.post(
-                "/api/ingest/eve",
-                json={"lines": []},
-                headers={"Authorization": f"Bearer {cfg.ingest_token}"},
-            )
-            self.assertEqual(ingest_response.status_code, 200)
+                production_orch.store.delete_auth_session(session_token)
+                production_orch.store.save_decision({
+                    "decision_id": "role-approval-test",
+                    "src_ip": "185.220.101.44",
+                    "dst_port": 80,
+                    "proto": "TCP",
+                    "final_verdict": "DUAL_CONFIRMED_ATTACK",
+                    "canonical_attack_class": "web-attack",
+                })
+                tier2_token = "server-side-tier2-session"
+                tier2_csrf = "tier2-csrf-token"
+                production_orch.store.save_auth_session(
+                    tier2_token,
+                    {
+                        "user": {"sub": "analyst-2", "name": "Responder", "role": "tier2"},
+                        "csrf_token": tier2_csrf,
+                    },
+                    time.time() + 3600,
+                )
+                client.cookies.set(
+                    "__Host-defenseguard_session",
+                    tier2_token,
+                    domain="soc.example.test",
+                    path="/",
+                )
+                approved = client.post(
+                    "/api/alerts/role-approval-test/approve",
+                    json={"role": "tier3", "ttl_minutes": 30},
+                    headers={"Origin": cfg.public_base_url, "X-CSRF-Token": tier2_csrf},
+                )
+                self.assertEqual(approved.status_code, 200)
+                rule = approved.json()["rule"]
+                self.assertEqual(rule["approved_by_role"], "tier2")
 
-            logout = client.post(
-                "/auth/logout",
-                headers={"Origin": cfg.public_base_url, "X-CSRF-Token": tier3_csrf},
-            )
-            self.assertEqual(logout.status_code, 200)
-            self.assertIn("Secure", logout.headers["set-cookie"])
-            self.assertEqual(production_orch.store.count_authenticated_sessions(), 0)
-        finally:
-            production_orch.store.close()
+                production_orch.store.delete_auth_session(tier2_token)
+                tier3_token = "server-side-tier3-session"
+                tier3_csrf = "tier3-csrf-token"
+                production_orch.store.save_auth_session(
+                    tier3_token,
+                    {
+                        "user": {"sub": "analyst-3", "name": "Administrator", "role": "tier3"},
+                        "csrf_token": tier3_csrf,
+                    },
+                    time.time() + 3600,
+                )
+                client.cookies.set(
+                    "__Host-defenseguard_session",
+                    tier3_token,
+                    domain="soc.example.test",
+                    path="/",
+                )
+                revoked = client.post(
+                    f"/api/rules/{rule['id']}/revoke",
+                    headers={"Origin": cfg.public_base_url, "X-CSRF-Token": tier3_csrf},
+                )
+                self.assertEqual(revoked.status_code, 200)
+
+                ingest_client = TestClient(
+                    production_app,
+                    base_url=cfg.public_base_url,
+                    follow_redirects=False,
+                    client=("127.0.0.1", 54322),
+                )
+                denied_ingest = ingest_client.post(
+                    "/api/ingest/eve",
+                    json={"lines": []},
+                    headers={"Authorization": "Bearer invalid-token"},
+                )
+                self.assertEqual(denied_ingest.status_code, 401)
+                system_logs, _ = production_orch.store.list_logs(category="system")
+                self.assertTrue(any(log["event_type"] == "service_ingest_rejected" for log in system_logs))
+
+                ingest_response = ingest_client.post(
+                    "/api/ingest/eve",
+                    json={"lines": []},
+                    headers={"Authorization": f"Bearer {cfg.ingest_token}"},
+                )
+                self.assertEqual(ingest_response.status_code, 200)
+
+                logout = client.post(
+                    "/auth/logout",
+                    headers={"Origin": cfg.public_base_url, "X-CSRF-Token": tier3_csrf},
+                )
+                self.assertEqual(logout.status_code, 200)
+                self.assertIn("Secure", logout.headers["set-cookie"])
+                self.assertEqual(production_orch.store.count_authenticated_sessions(), 0)
+            finally:
+                production_orch.store.close()
 
     def test_database_backup_and_model_release_evidence_are_verified(self):
         backup_dir = Path(self.tmpdir.name) / "backups"
@@ -298,7 +397,7 @@ class TestSOCDashboard(unittest.TestCase):
         self.assertEqual(self.orch._backup_check()["status"], "PASS")
         bad_backup_dir = Path(self.tmpdir.name) / "invalid-backup"
         bad_backup_dir.mkdir()
-        (bad_backup_dir / "siem-invalid.sqlite3").write_text("not a database", encoding="utf-8")
+        (bad_backup_dir / "siem-invalid.sql").write_text("not a database", encoding="utf-8")
         self.dash_cfg.backup_dir = bad_backup_dir
         self.assertEqual(self.orch._backup_check()["status"], "FAIL")
         self.dash_cfg.backup_dir = backup_dir
@@ -337,7 +436,7 @@ class TestSOCDashboard(unittest.TestCase):
         self.assertEqual(self.orch._model_validation_check()["status"], "BLOCKED")
 
     def test_api_mutations_are_disabled_without_auth_by_default(self):
-        self.assertFalse(DashboardConfig(db_path=self.db_path).allow_unauthenticated_local_actions)
+        self.assertFalse(DashboardConfig(db_name=self.scratch_db).allow_unauthenticated_local_actions)
         self.orch.dashboard_config.allow_unauthenticated_local_actions = False
         response = self.client.post("/api/ingest/eve", json={"lines": []})
         self.assertEqual(response.status_code, 503)
@@ -605,7 +704,7 @@ class TestSOCDashboard(unittest.TestCase):
                 "dest_port": 443,
                 "proto": "TCP",
                 "flow": {"age": 1.0, "pkts_toserver": 10, "pkts_toclient": 12, "bytes_toserver": 1200, "bytes_toclient": 12000},
-                "tcp": {"syn": True, "ack": True, "psh": True, "fin": True},
+                "tcp": {"syn": True, "ack": True, "fin": True},
             })
             self.client.post("/api/ingest/eve", json={"lines": [line]})
             update = ws.receive_json()
@@ -613,30 +712,31 @@ class TestSOCDashboard(unittest.TestCase):
             self.assertEqual(update["data"]["decisions_count"], 1)
 
     def test_log_retention_prunes_decisions_and_raw_system_events(self):
-        store = SIEMStore(Path(self.tmpdir.name) / "retention.db", log_retention_days=1)
-        try:
-            store.save_decision({
-                "decision_id": "expired-decision",
-                "flow_id": 1,
-                "severity": "INFO",
-                "final_verdict": "BENIGN",
-                "canonical_attack_class": "benign",
-            })
-            store.save_xai_bundle({"decision_id": "expired-decision", "flow_id": 1, "roles": {}})
-            store.save_network_event_logs([json.dumps({"event_type": "flow", "flow_id": 1})])
-            store.save_system_log("INFO", "test", "started", "test service event")
-            expired_at = time.time() - (2 * 24 * 60 * 60)
-            with store._lock:
-                store._conn.execute("UPDATE decisions SET created_at = ?", (expired_at,))
-                store._conn.execute("UPDATE xai_bundles SET created_at = ?", (expired_at,))
-                store._conn.execute("UPDATE event_logs SET created_at = ?", (expired_at,))
-                store._conn.commit()
-            store.prune_expired_logs(force=True)
-            _, total = store.list_logs()
-            self.assertEqual(total, 0)
-            self.assertIsNone(store.get_decision_detail("expired-decision"))
-        finally:
-            store.close()
+        with _scratch_pg_database() as dbname:
+            store = SIEMStore(dbname=dbname, log_retention_days=1)
+            try:
+                store.save_decision({
+                    "decision_id": "expired-decision",
+                    "flow_id": 1,
+                    "severity": "INFO",
+                    "final_verdict": "BENIGN",
+                    "canonical_attack_class": "benign",
+                })
+                store.save_xai_bundle({"decision_id": "expired-decision", "flow_id": 1, "roles": {}})
+                store.save_network_event_logs([json.dumps({"event_type": "flow", "flow_id": 1})])
+                store.save_system_log("INFO", "test", "started", "test service event")
+                expired_at = time.time() - (2 * 24 * 60 * 60)
+                with store._lock:
+                    store._conn.execute("UPDATE decisions SET created_at = %s", (expired_at,))
+                    store._conn.execute("UPDATE xai_bundles SET created_at = %s", (expired_at,))
+                    store._conn.execute("UPDATE event_logs SET created_at = %s", (expired_at,))
+                    store._conn.commit()
+                store.prune_expired_logs(force=True)
+                _, total = store.list_logs()
+                self.assertEqual(total, 0)
+                self.assertIsNone(store.get_decision_detail("expired-decision"))
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

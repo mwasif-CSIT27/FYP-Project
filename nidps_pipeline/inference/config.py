@@ -13,11 +13,11 @@ class InferenceConfig:
     output_stream: str = os.environ.get("NIDPS_ML_PRED_STREAM", "nidps:ml_predictions")
     consumer_group: str = os.environ.get("NIDPS_ML_GROUP", "nidps-ml-workers")
     consumer_name: str = os.environ.get("NIDPS_ML_CONSUMER", "ml-worker-1")
-    batch_size: int = 64
-    block_ms: int = 25
-    enable_xai: bool = False
-    enable_window_state: bool = True
-    publish_benign: bool = True
+    batch_size: int = int(os.environ.get("NIDPS_BATCH_SIZE","64"))
+    block_ms: int = int(os.environ.get("NIDPS_BLOCK_MS","25"))
+    enable_xai: bool = os.environ.get("NIDPS_ENABLE_XAI","False").lower() in {"1","true","yes"}
+    enable_window_state: bool = os.environ.get("NIDPS_ENABLE_WINDOW","True").lower() in {"1","true","yes"}
+    publish_benign: bool = os.environ.get("NIDPS_PUBLISH_BENIGN","True").lower() in {"1","true","yes"}
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:

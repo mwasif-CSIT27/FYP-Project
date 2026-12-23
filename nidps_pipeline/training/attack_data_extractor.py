@@ -45,7 +45,7 @@ try:
     )
     from .data_extractor import _add_derived_columns
 except ImportError:
-    from config import (
+    from nidps_pipeline.config import (
         ATTACK_CLASS_IDS,
         AUTH_REMOTE_PORTS,
         CLASS_NAMES,

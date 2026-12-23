@@ -28,18 +28,18 @@ class IngestionConfig:
         "NIDPS_STREAM_BACKEND",
         "redis" if os.environ.get("NIDPS_ENVIRONMENT", "").strip().lower() == "production" else "auto",
     )  # "auto" | "redis" | "memory"
-    flow_stream: str = "nidps:flows"
-    alert_stream: str = "nidps:alerts"
-    dashboard_channel: str = "nidps:dashboard"
-    consumer_group: str = "nidps-ml-workers"
-    consumer_name: str = "worker-1"
-    stream_maxlen: int = 100_000
-    batch_size: int = 64
-    block_ms: int = 25
-    alert_cache_ttl_s: float = 120.0
-    alert_cache_maxsize: int = 50_000
+    flow_stream: str = os.environ.get("NIDPS_FLOW_STREAM","nidps:flows")
+    alert_stream: str = os.environ.get("NIDPS_ALERT_STREAM","nidps:alerts")
+    dashboard_channel: str = os.environ.get("NIDPS_DASHBOARD_CHANNEL","nidps:dashboard")
+    consumer_group: str = os.environ.get("NIDPS_CONSUMER_GROUP","nidps-ml-workers")
+    consumer_name: str = os.environ.get("NIDPS_CONSUMER_NAME","worker-1")
+    stream_maxlen: int = int(os.environ.get("NIDPS_STREAM_MAXLEN","100000"))
+    batch_size: int = int(os.environ.get("NIDPS_BATCH_SIZE","64"))
+    block_ms: int = int(os.environ.get("NIDPS_BLOCK_MS","25"))
+    alert_cache_ttl_s: float = float(os.environ.get("NIDPS_ALERT_TTL_S","120.0"))
+    alert_cache_maxsize: int = int(os.environ.get("NIDPS_ALERT_MAXSIZE","50000"))
     eve_path: Path = SURICATA_EVE_PATH
-    poll_interval_s: float = 0.01
+    poll_interval_s: float = float(os.environ.get("NIDPS_POLL_INTERVAL_S","0.01"))
 
     def __post_init__(self) -> None:
         self.backend = self.backend.lower().strip()

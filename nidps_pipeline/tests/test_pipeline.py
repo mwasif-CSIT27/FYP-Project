@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from nidps_pipeline import NIDPSPipeline, preprocess_raw_flows
-from config import CLASS_NAMES, DATA_DIR, REPORTS_DIR
+from nidps_pipeline.config import CLASS_NAMES, DATA_DIR, REPORTS_DIR
 
 
 def run_live_tests() -> dict:

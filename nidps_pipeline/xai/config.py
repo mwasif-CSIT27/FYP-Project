@@ -15,10 +15,10 @@ class XAIConfig:
     dashboard_channel: str = os.environ.get("NIDPS_DASHBOARD_XAI_CHANNEL", "nidps:dashboard_xai")
     consumer_group: str = os.environ.get("NIDPS_XAI_GROUP", "nidps-xai-workers")
     consumer_name: str = os.environ.get("NIDPS_XAI_CONSUMER", "xai-worker-1")
-    batch_size: int = 16
-    block_ms: int = 25
-    roles: Tuple[str, ...] = ("tier1", "tier2", "tier3")
-    skip_benign: bool = True
+    batch_size: int = int(os.environ.get("NIDPS_XAI_BATCH_SIZE","16"))
+    block_ms: int = int(os.environ.get("NIDPS_BLOCK_MS","25"))
+    roles: Tuple[str, ...] = tuple(os.environ.get("NIDPS_XAI_ROLES","tier1,tier2,tier3").split(","))
+    skip_benign: bool = os.environ.get("NIDPS_SKIP_BENIGN","True").lower() in {"1","true","yes"}
 
     def __post_init__(self) -> None:
         if self.batch_size <= 0:

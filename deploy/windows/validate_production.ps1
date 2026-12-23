@@ -14,7 +14,7 @@ if (-not (Test-Path $PythonExe)) {
 Push-Location $RepoRoot
 try {
     if ($RunBackup) {
-        Write-Host "Running SQLite online backup..." -ForegroundColor Cyan
+        Write-Host "Running PostgreSQL backup (pg_dump)..." -ForegroundColor Cyan
         & $PythonExe -m nidps_pipeline.soc_dashboard.backup
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

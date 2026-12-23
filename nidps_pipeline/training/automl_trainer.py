@@ -48,7 +48,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import RobustScaler
 
-from config import (
+from nidps_pipeline.config import (
     BEHAVIORAL_ONLY_FEATURES,
     CLASS_NAMES,
     DATA_DIR,

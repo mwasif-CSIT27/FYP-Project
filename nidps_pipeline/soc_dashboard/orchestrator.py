@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import sqlite3
+import psycopg2
 import sys
 import time
 from datetime import datetime, timezone
@@ -72,10 +72,7 @@ class PipelineOrchestrator:
             broker=self.broker,
             pipeline=self.pipeline,
         )
-        self.store = SIEMStore(
-            self.dashboard_config.db_path,
-            log_retention_days=self.dashboard_config.log_retention_days,
-        )
+        self.store = SIEMStore.from_config(self.dashboard_config)
         self.enforcer = SafeIPSEnforcer(
             config=self.dashboard_config,
             store=self.store,
@@ -226,12 +223,12 @@ class PipelineOrchestrator:
             }
         try:
             backups = [
-                path for path in backup_dir.glob("siem-*.sqlite3")
+                path for path in backup_dir.glob("siem-*.sql")
                 if path.is_file() and path.stat().st_size > 0
             ]
             newest = max(backups, key=lambda path: path.stat().st_mtime, default=None)
             if newest is None:
-                evidence = "No non-empty scheduled SQLite backup was found."
+                evidence = "No non-empty scheduled PostgreSQL backup was found."
                 status = "BLOCKED"
             else:
                 backup_stat = newest.stat()
@@ -242,12 +239,12 @@ class PipelineOrchestrator:
                     backup_stat.st_mtime_ns,
                 )
                 if signature != self._last_backup_signature:
-                    connection = sqlite3.connect(f"{newest.resolve().as_uri()}?mode=ro", uri=True)
-                    try:
-                        result = connection.execute("PRAGMA quick_check").fetchone()
-                        self._last_backup_integrity = str(result[0]) if result else "unknown"
-                    finally:
-                        connection.close()
+                    head = newest.read_text(
+                        encoding="utf-8", errors="replace"
+                    )[:2048]
+                    self._last_backup_integrity = (
+                        "ok" if "PostgreSQL database dump" in head else "unknown"
+                    )
                     self._last_backup_signature = signature
                 if age_seconds < -300:
                     evidence = "Newest backup timestamp is more than five minutes in the future."
@@ -257,18 +254,18 @@ class PipelineOrchestrator:
                     status = "BLOCKED"
                 elif not self._last_backup_integrity or self._last_backup_integrity.lower() != "ok":
                     evidence = (
-                        "Newest backup failed SQLite quick_check: "
+                        "Newest backup failed the pg_dump content check: "
                         f"{self._last_backup_integrity or 'unknown'}."
                     )
                     status = "FAIL"
                 else:
                     evidence = (
                         f"Newest verified backup is {age_seconds / 3600:.1f} hours old; "
-                        "its SQLite quick_check passed."
+                        "its pg_dump content check passed."
                     )
                     status = "PASS"
-        except sqlite3.DatabaseError as exc:
-            evidence = f"Newest backup failed SQLite quick_check ({type(exc).__name__})."
+        except psycopg2.Error as exc:
+            evidence = f"Newest backup failed the pg_dump content check ({type(exc).__name__})."
             status = "FAIL"
         except OSError as exc:
             evidence = f"Backup directory could not be inspected ({type(exc).__name__})."
@@ -430,11 +427,7 @@ class PipelineOrchestrator:
             "layer4_decision_fusion": layer4,
             "layer5_async_xai": layer5,
             "layer6_siem_dashboard": {
-                "db_path": (
-                    "external_sqlite"
-                    if self.dashboard_config.production_mode
-                    else str(self.dashboard_config.db_path)
-                ),
+                "db_target": self.dashboard_config.db_target,
                 "kpis": self.store.summary_kpis(),
             },
         }
@@ -488,10 +481,10 @@ class PipelineOrchestrator:
         try:
             db_integrity = self.store.database_integrity()
             db_integrity_status = "PASS" if db_integrity.lower() == "ok" else "FAIL"
-            db_integrity_evidence = f"SQLite quick_check: {db_integrity}."
-        except sqlite3.DatabaseError as exc:
+            db_integrity_evidence = f"PostgreSQL liveness probe: {db_integrity}."
+        except psycopg2.Error as exc:
             db_integrity_status = "FAIL"
-            db_integrity_evidence = f"SQLite quick_check failed ({type(exc).__name__})."
+            db_integrity_evidence = f"PostgreSQL liveness probe failed ({type(exc).__name__})."
 
         if layer2.get("backend") != "redis" or fallback_reason:
             broker_status = "BLOCKED"
@@ -555,7 +548,7 @@ class PipelineOrchestrator:
                 "evidence": broker_evidence,
             },
             {
-                "name": "SQLite database integrity",
+                "name": "PostgreSQL database integrity",
                 "status": db_integrity_status,
                 "evidence": db_integrity_evidence,
             },

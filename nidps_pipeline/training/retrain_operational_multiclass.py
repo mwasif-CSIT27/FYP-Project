@@ -37,7 +37,7 @@ try:
     )
 except ImportError:
     from attack_data_extractor import extract_attack_datasets
-    from config import (
+    from nidps_pipeline.config import (
         ATTACK_ML_CLASS_IDS,
         BEHAVIORAL_MULTICLASS_FEATURES,
         CLASS_NAMES,

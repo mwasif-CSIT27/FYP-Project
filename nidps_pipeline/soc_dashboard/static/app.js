@@ -1251,7 +1251,7 @@
       <div class="panel"><span class="kpi-label">Suricata Version</span><strong class="kpi-value mono" style="font-size:18px;">${esc(l.layer1_suricata.version || "8.0.5")}</strong><span class="kpi-sub">Engine ready: ${l.layer1_suricata.ready}</span></div>
       <div class="panel"><span class="kpi-label">Npcap Live Driver</span><strong class="kpi-value mono" style="font-size:18px;">${l.layer1_suricata.npcap ? "ENABLED" : "OFFLINE"}</strong><span class="kpi-sub">Capture running: ${sRunning}</span></div>
       <div class="panel"><span class="kpi-label">Stream Broker</span><strong class="kpi-value mono" style="font-size:18px;">${esc(String(l.layer2_ingestion.backend || "memory").toUpperCase())}</strong><span class="kpi-sub">Flows published: ${l.layer2_ingestion.flows_published}</span></div>
-      <div class="panel"><span class="kpi-label">Database Integrity</span><strong class="kpi-value mono" style="font-size:18px;">${esc(String(h.database_integrity || "ok").toUpperCase())}</strong><span class="kpi-sub">SQLite WAL store</span></div>
+      <div class="panel"><span class="kpi-label">Database Integrity</span><strong class="kpi-value mono" style="font-size:18px;">${esc(String(h.database_integrity || "ok").toUpperCase())}</strong><span class="kpi-sub">PostgreSQL store</span></div>
     `;
 
     const layerStatus = (layer) => Number(layer.errors || 0) > 0 ? "DEGRADED" : "ACTIVE";

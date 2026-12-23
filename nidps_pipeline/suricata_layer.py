@@ -153,9 +153,13 @@ class SuricataEngine:
         return self._capabilities
 
     def validate_config(self) -> Tuple[bool, str]:
-        """Run `suricata -T` against the configured YAML and rules."""
+        """Run `suricata -T` against the configured YAML and rules.
+        Runs from the config file's directory so relative paths (default-rule-path)
+        resolve correctly — Suricata resolves them relative to CWD, not the config file.
+        """
         binary = self._require_binary()
         self.config.log_dir.mkdir(parents=True, exist_ok=True)
+        config_dir = self.config.config_path.parent
         proc = subprocess.run(
             [
                 str(binary),
@@ -169,6 +173,7 @@ class SuricataEngine:
             text=True,
             timeout=60,
             check=False,
+            cwd=str(config_dir),
         )
         output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         return proc.returncode == 0, output
@@ -341,11 +346,14 @@ class SuricataEngine:
         if self.is_running():
             raise RuntimeError("Suricata process is already running.")
         cmd = self.build_command(mode=mode, interface=interface, nfqueue=nfqueue)
+        # DEVNULL, not PIPE: an un-drained PIPE fills its ~4-8KB OS buffer
+        # during a long live capture and would block the Suricata sensor.
+        # Suricata logs to its own eve.json/fast.log under -l; the console
+        # banner is not needed for live mode.
         self._process = subprocess.Popen(
             cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         return self._process.pid
 
