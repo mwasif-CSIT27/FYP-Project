@@ -1,0 +1,15 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+**/__pycache__
+*.py[cod]
+.env
+.env.*
+nidps_pipeline/data/
+nidps_pipeline/suricata/logs/
+nidps_pipeline/tests/
+nidps_pipeline/reports/figures/
+*.pdf
+research_paper/
+generate_pdf.py

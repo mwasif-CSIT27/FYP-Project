@@ -12,6 +12,22 @@ Defense Guard combines Suricata telemetry with machine-learning inference, decis
 
 See [the pipeline guide](nidps_pipeline/README.md) for architecture, configuration, testing, and deployment details.
 
+## Docker Compose (local development)
+
+Docker Desktop or another Docker Engine must be running. Compose starts the app, Redis, and PostgreSQL; the app waits until both data services pass their health checks. Redis/PostgreSQL persistence uses named volumes. Only the dashboard is published, bound to localhost; Redis and PostgreSQL stay on the private Compose network.
+
+```powershell
+Copy-Item .env.docker.example .env.docker
+notepad .env.docker
+# Set NIDPS_DB_PASSWORD to a generated value, e.g. python -c "import secrets; print(secrets.token_urlsafe(32))"
+docker compose --env-file .env.docker up --build -d
+docker compose --env-file .env.docker ps
+```
+
+Open `http://127.0.0.1:8000`. View startup output with `docker compose --env-file .env.docker logs -f app`; verify Redis with `docker compose --env-file .env.docker exec redis redis-cli ping`.
+
+This Compose setup is for local development, not production: its Redis service has no ACL password. Live Suricata capture remains on the Windows host; the app container can read EVE logs from `nidps_pipeline/suricata/logs`. For production deployment requirements, use the pipeline guide.
+
 ## Quick start (Windows)
 
 Create a virtual environment and install the project dependencies:

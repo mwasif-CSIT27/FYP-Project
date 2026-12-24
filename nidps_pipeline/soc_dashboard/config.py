@@ -133,11 +133,16 @@ class DashboardConfig:
             is_loopback = ipaddress.ip_address(self.host).is_loopback
         except ValueError:
             is_loopback = self.host.strip().lower() == "localhost"
-        if not is_loopback:
+        containerized_bind = (
+            self.environment == "development"
+            and self.host == "0.0.0.0"
+            and os.environ.get("NIDPS_CONTAINERIZED", "").strip().lower() in {"1", "true", "yes"}
+        )
+        if not is_loopback and not containerized_bind:
             raise ValueError(
                 "Remote dashboard binding is disabled; the process must stay loopback-bound "
-                "behind the authenticated HTTPS reverse proxy. "
-                "Use 127.0.0.1 or ::1."
+                "behind the authenticated HTTPS reverse proxy. Use 127.0.0.1 or ::1, or "
+                "explicitly enable NIDPS_CONTAINERIZED for an isolated container bind."
             )
         if self.environment == "production":
             missing = [

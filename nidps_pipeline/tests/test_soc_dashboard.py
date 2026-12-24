@@ -7,6 +7,7 @@ import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import fakeredis
 import psycopg2
@@ -159,6 +160,14 @@ class TestSOCDashboard(unittest.TestCase):
     def test_remote_dashboard_bind_is_rejected_without_auth(self):
         with self.assertRaisesRegex(ValueError, "Remote dashboard binding is disabled"):
             DashboardConfig(host="0.0.0.0")
+
+    def test_container_dashboard_bind_requires_explicit_container_mode(self):
+        with patch.dict(os.environ, {"NIDPS_CONTAINERIZED": "true"}):
+            config = DashboardConfig(host="0.0.0.0")
+        self.assertEqual(config.host, "0.0.0.0")
+        with patch.dict(os.environ, {"NIDPS_CONTAINERIZED": "true"}):
+            with self.assertRaisesRegex(ValueError, "Remote dashboard binding is disabled"):
+                DashboardConfig(environment="production", host="0.0.0.0")
 
     def test_production_configuration_requires_encrypted_oidc_and_service_credentials(self):
         production_values = {

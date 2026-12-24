@@ -1,0 +1,92 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - noeviction
+      - --save
+      - ""
+    volumes:
+      - nidps_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - nidps
+
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${NIDPS_DB_NAME:?Set NIDPS_DB_NAME in .env.docker}
+      POSTGRES_USER: ${NIDPS_DB_USER:?Set NIDPS_DB_USER in .env.docker}
+      POSTGRES_PASSWORD: ${NIDPS_DB_PASSWORD:?Set NIDPS_DB_PASSWORD in .env.docker}
+    volumes:
+      - nidps_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    networks:
+      - nidps
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      NIDPS_ENVIRONMENT: development
+      NIDPS_CONTAINERIZED: "true"
+      NIDPS_STREAM_BACKEND: redis
+      NIDPS_REDIS_URL: redis://redis:6379/0
+      NIDPS_DASHBOARD_HOST: 0.0.0.0
+      NIDPS_DB_HOST: postgres
+      NIDPS_DB_PORT: "5432"
+      NIDPS_DB_NAME: ${NIDPS_DB_NAME:?Set NIDPS_DB_NAME in .env.docker}
+      NIDPS_DB_USER: ${NIDPS_DB_USER:?Set NIDPS_DB_USER in .env.docker}
+      NIDPS_DB_PASSWORD: ${NIDPS_DB_PASSWORD:?Set NIDPS_DB_PASSWORD in .env.docker}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${NIDPS_DASHBOARD_HOST_PORT:-8000}:8000"
+    volumes:
+      - type: bind
+        source: ./nidps_pipeline/suricata/logs
+        target: /app/nidps_pipeline/suricata/logs
+        read_only: true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    networks:
+      - nidps
+
+networks:
+  nidps:
+
+volumes:
+  nidps_redis_data:
+  nidps_postgres_data:

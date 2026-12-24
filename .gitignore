@@ -2,6 +2,7 @@
 deploy/windows/production.env
 *.env
 !*.env.example
+.env.docker
 
 # Virtual environments & Python caches
 .venv/
