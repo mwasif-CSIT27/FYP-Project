@@ -61,6 +61,7 @@ class DecisionFusionWorker:
         self._conflicts_resolved = 0
         self._duplicates_suppressed = 0
         self._errors = 0
+        self._last_error: Optional[str] = None
 
     def _drain_alerts(self) -> int:
         """Pull pending Suricata alerts from `nidps:alerts` into `alert_cache`."""
@@ -145,6 +146,7 @@ class DecisionFusionWorker:
             except Exception as exc:
                 with self._lock:
                     self._errors += 1
+                    self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Layer 4 fusion failed on message %s: %s", msg.message_id, exc)
             finally:
                 ack_ids.append(msg.message_id)
@@ -170,6 +172,7 @@ class DecisionFusionWorker:
                 "conflicts_resolved": self._conflicts_resolved,
                 "duplicates_suppressed": self._duplicates_suppressed,
                 "errors": self._errors,
+                "last_error": self._last_error,
                 "backend": self.broker.backend_name,
                 "alert_cache": self.alert_cache.stats(),
             }

@@ -148,6 +148,9 @@ def create_app(
             "Defense Guard dashboard service started.",
             {"log_retention_days": orch.dashboard_config.log_retention_days},
         )
+        app_instance.state.dashboard_ready = True
+        app_instance.state.dashboard_startup_complete = True
+        app_instance.state.last_runtime_error = None
 
         async def _live_eve_tailer() -> None:
             nonlocal last_tailer_error
@@ -163,6 +166,7 @@ def create_app(
                                 "kpis": orch.store.summary_kpis(),
                             })
                     last_tailer_error = None
+                    app_instance.state.last_runtime_error = None
                 except Exception as exc:
                     error_message = f"{type(exc).__name__}: {exc}"
                     if error_message != last_tailer_error:
@@ -173,6 +177,7 @@ def create_app(
                             error_message,
                         )
                         last_tailer_error = error_message
+                    app_instance.state.last_runtime_error = error_message
                 try:
                     await asyncio.wait_for(
                         stop_flag.wait(),
@@ -188,6 +193,7 @@ def create_app(
             yield
         finally:
             stop_flag.set()
+            app_instance.state.dashboard_ready = False
             if tail_task is not None:
                 await tail_task
             orch.store.save_system_log(
@@ -203,6 +209,9 @@ def create_app(
         description="Defense Guard SOC dashboard for Suricata, ML decision fusion, and role-aware XAI.",
         lifespan=lifespan,
     )
+    app.state.dashboard_ready = False
+    app.state.dashboard_startup_complete = False
+    app.state.last_runtime_error = None
     allowed_hosts = ["127.0.0.1", "localhost"]
     if cfg.production_mode and cfg.public_hostname:
         allowed_hosts.append(cfg.public_hostname)

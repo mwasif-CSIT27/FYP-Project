@@ -699,6 +699,13 @@ class TestSOCDashboard(unittest.TestCase):
         self.assertEqual(len(new_lines), 1)
         self.assertEqual(self.orch.read_new_eve_lines(), [])
 
+    def test_dashboard_readiness_tracks_lifespan(self):
+        self.assertFalse(self.app.state.dashboard_ready)
+        with self.client:
+            self.assertTrue(self.app.state.dashboard_ready)
+            self.assertTrue(self.app.state.dashboard_startup_complete)
+        self.assertFalse(self.app.state.dashboard_ready)
+
     def test_websocket_live_stream(self):
         with self.client.websocket_connect("/ws/alerts") as ws:
             hello = ws.receive_json()

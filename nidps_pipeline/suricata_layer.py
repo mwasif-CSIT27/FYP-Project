@@ -181,7 +181,7 @@ class SuricataEngine:
     def list_interfaces(self) -> List[Dict[str, str]]:
         """
         List active capture interfaces.
-        On Windows, queries active IPv4 adapters and maps GUIDs to `\\Device\\NPF_{GUID}`.
+        On Windows, queries active adapters and maps GUIDs to `\\Device\\NPF_{GUID}`.
         On Linux/macOS, parses `suricata --list-adapters`.
         """
         if os.name == "nt":
@@ -189,10 +189,8 @@ class SuricataEngine:
                 "$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' };"
                 "$ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' };"
                 "$rows = foreach ($a in $adapters) {"
-                "  $ipObj = $ips | Where-Object { $_.InterfaceIndex -eq $a.ifIndex } | Select-Object -First 1;"
-                "  if ($ipObj) {"
-                "    [PSCustomObject]@{ name = $a.Name; description = $a.InterfaceDescription; guid = $a.InterfaceGuid; ipv4 = $ipObj.IPAddress }"
-                "  }"
+                "  $ipAddresses = @($ips | Where-Object { $_.InterfaceIndex -eq $a.ifIndex } | ForEach-Object { $_.IPAddress });"
+                "  [PSCustomObject]@{ name = $a.Name; description = $a.InterfaceDescription; guid = $a.InterfaceGuid; ipv4 = ($ipAddresses -join ', ') }"
                 "};"
                 "$rows | ConvertTo-Json -Compress"
             )
@@ -203,13 +201,20 @@ class SuricataEngine:
                 timeout=15,
                 check=False,
             )
+            if proc.returncode != 0:
+                details = (
+                    proc.stderr or proc.stdout or "PowerShell adapter query failed."
+                ).strip()
+                raise RuntimeError(details)
             raw = (proc.stdout or "").strip()
             if not raw:
                 return []
             try:
                 parsed = json.loads(raw)
-            except json.JSONDecodeError:
-                return []
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    "Could not parse active network adapters returned by PowerShell."
+                ) from exc
             items = [parsed] if isinstance(parsed, dict) else list(parsed)
             results: List[Dict[str, str]] = []
             for item in items:

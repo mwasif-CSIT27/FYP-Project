@@ -87,6 +87,7 @@ class AsyncXAIWorker:
         self._explained_total = 0
         self._skipped_benign = 0
         self._errors = 0
+        self._last_error: Optional[str] = None
         self._total_xai_ms = 0.0
         self._max_xai_ms = 0.0
 
@@ -152,6 +153,7 @@ class AsyncXAIWorker:
             except Exception as exc:
                 with self._lock:
                     self._errors += 1
+                    self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Layer 5 XAI failed on message %s: %s", msg.message_id, exc)
             finally:
                 ack_ids.append(msg.message_id)
@@ -176,6 +178,7 @@ class AsyncXAIWorker:
                 "explained_total": self._explained_total,
                 "skipped_benign": self._skipped_benign,
                 "errors": self._errors,
+                "last_error": self._last_error,
                 "avg_xai_ms": avg_ms,
                 "max_xai_ms": round(self._max_xai_ms, 3),
                 "roles": list(self.config.roles),

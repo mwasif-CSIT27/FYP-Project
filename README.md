@@ -43,10 +43,14 @@ Run the unit tests:
 .\.venv\Scripts\python.exe -m unittest discover -s nidps_pipeline\tests -p "test_*.py"
 ```
 
-For the full launcher options, including preflight and live Suricata capture, run:
+Start the complete live system. The launcher lists active capture interfaces so you can select one; it exits without starting downstream layers if live capture cannot start:
 
 ```powershell
-.\.venv\Scripts\python.exe start_system\app.py --help
+.\.venv\Scripts\python.exe start_system\app.py
 ```
+
+You can select a known adapter without the prompt using `--interface "Ethernet"`. `--no-suricata` is an explicit partial mode that starts Layers 2-6 without live Layer 1 capture. For preflight or other options, run `.\.venv\Scripts\python.exe start_system\app.py --help`.
+
+While running, the terminal refreshes a fixed live-status panel every 10 seconds instead of appending status lines. It shows capture/EVE freshness, ingestion and inference totals, fusion/XAI progress, dashboard readiness, and the latest layer error.
 
 Keep local secrets in an untracked `.env` file. Never commit production credentials or real network data.

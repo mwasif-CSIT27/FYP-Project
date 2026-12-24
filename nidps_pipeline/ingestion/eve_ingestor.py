@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import threading
 import time
@@ -26,6 +27,8 @@ from suricata_layer import (
 from .alert_cache import FlowAlertCache
 from .config import IngestionConfig
 from .stream_broker import StreamBroker, create_broker
+
+logger = logging.getLogger(__name__)
 
 
 class EveIngestor:
@@ -49,6 +52,7 @@ class EveIngestor:
         self._alerts_cached = 0
         self._ignored_events = 0
         self._errors = 0
+        self._last_error: Optional[str] = None
 
     def ingest_line(self, raw_line: str) -> Optional[str]:
         """Parse and route one `eve.json` line. Returns `'flow'`, `'alert'`, `'drop'`, or `None`."""
@@ -77,9 +81,11 @@ class EveIngestor:
                 with self._lock:
                     self._flows_published += 1
                 return "flow"
-        except Exception:
+        except Exception as exc:
             with self._lock:
                 self._errors += 1
+                self._last_error = f"{ev_type} event: {type(exc).__name__}: {exc}"
+            logger.warning("Layer 2 failed to ingest %s event: %s", ev_type, exc)
             return None
         return None
 
@@ -147,6 +153,7 @@ class EveIngestor:
                 "alerts_cached": self._alerts_cached,
                 "ignored_events": self._ignored_events,
                 "errors": self._errors,
+                "last_error": self._last_error,
                 "backend": self.broker.backend_name,
                 "broker_health": self.broker.health(),
                 "alert_cache": self.alert_cache.stats(),

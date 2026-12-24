@@ -82,6 +82,7 @@ class MLInferenceWorker:
         self._behavioral_anomalies = 0
         self._benign_flows = 0
         self._errors = 0
+        self._last_error: Optional[str] = None
         self._total_latency_ms = 0.0
         self._max_latency_ms = 0.0
 
@@ -146,6 +147,7 @@ class MLInferenceWorker:
             except Exception as exc:
                 with self._lock:
                     self._errors += 1
+                    self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Layer 3 failed on message %s: %s", msg.message_id, exc)
             finally:
                 ack_ids.append(msg.message_id)
@@ -173,6 +175,7 @@ class MLInferenceWorker:
                 "behavioral_anomalies": self._behavioral_anomalies,
                 "benign_flows": self._benign_flows,
                 "errors": self._errors,
+                "last_error": self._last_error,
                 "avg_latency_ms": avg_ms,
                 "max_latency_ms": round(self._max_latency_ms, 3),
                 "backend": self.broker.backend_name,

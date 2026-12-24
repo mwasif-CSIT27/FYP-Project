@@ -12,13 +12,13 @@
 #  interface, no replay/simulation flags are used.
 #
 #  Usage:
-#    .\start_live.ps1                 # auto-detect interface
+#    .\start_live.ps1                 # select an interface interactively
 #    .\start_live.ps1 -Interface "Ethernet"
 #    .\start_live.ps1 -Check          # preflight check only, then exit
 #    .\start_live.ps1 -Port 9000
 # ============================================================
 param(
-    [string]$Interface = "auto",
+    [string]$Interface = "",
     [int]$Port = 8000,
     [switch]$Check
 )
@@ -68,7 +68,7 @@ if (Test-Path $EnvFile) {
 # --- 3. Preflight check of all 6 layers ------------------------
 Write-Host ""
 Write-Host "Running preflight check of all 6 layers..." -ForegroundColor Cyan
-$checkArgs = @($AppScript, "--check", "--interface", $Interface, "--port", $Port.ToString())
+$checkArgs = @($AppScript, "--check", "--port", $Port.ToString())
 & $VenvPython @checkArgs
 $checkCode = $LASTEXITCODE
 if ($checkCode -ne 0) {
@@ -88,6 +88,9 @@ Write-Host "Starting LIVE system: live Suricata capture -> all 6 layers..." -For
 Write-Host "Dashboard: http://127.0.0.1:$Port  (Ctrl+C stops everything cleanly)" -ForegroundColor Green
 Write-Host ""
 
-$liveArgs = @($AppScript, "--interface", $Interface, "--port", $Port.ToString())
+$liveArgs = @($AppScript, "--port", $Port.ToString())
+if ($Interface) {
+    $liveArgs += @("--interface", $Interface)
+}
 & $VenvPython @liveArgs
 exit $LASTEXITCODE
