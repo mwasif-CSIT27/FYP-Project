@@ -37,7 +37,7 @@ class TestXAILayer(unittest.TestCase):
         self.assertTrue(zd.startswith("#"))
 
     def test_xai_worker_skips_benign_and_isolates_errors(self):
-        ing_cfg = IngestionConfig(backend="memory")
+        ing_cfg = IngestionConfig(backend="memory", stream_claim_idle_ms=0)
         xai_cfg = XAIConfig()
         broker = MemoryStreamBroker(ing_cfg)
         worker = AsyncXAIWorker(
@@ -56,6 +56,8 @@ class TestXAILayer(unittest.TestCase):
         m = worker.metrics()
         self.assertEqual(m["skipped_benign"], 1)
         self.assertEqual(m["errors"], 1)
+        self.assertEqual(worker.run_once(), [])
+        self.assertEqual(worker.metrics()["errors"], 2)
 
     def test_end_to_end_5_layers_l1_to_l5_role_aware_xai(self):
         fake_client = fakeredis.FakeRedis(decode_responses=True)

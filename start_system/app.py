@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -144,6 +145,46 @@ def _select_capture_interface(interfaces: List[Dict[str, str]]) -> str:
             adapter = interfaces[int(choice) - 1]
             return adapter.get("name") or adapter["npcap_device"]
         print(f"  Invalid selection. Enter a number from 1 to {len(interfaces)}, or Q to quit.")
+
+
+def _capture_adapter(
+    interfaces: List[Dict[str, str]],
+    interface: str,
+    device: str,
+) -> Dict[str, str]:
+    """Return adapter metadata for the device Suricata actually started on."""
+    for adapter in interfaces:
+        if device and adapter.get("npcap_device", "").lower() == device.lower():
+            return adapter
+    requested = interface.strip().lower()
+    for adapter in interfaces:
+        if requested and requested in {
+            adapter.get("name", "").lower(),
+            adapter.get("ipv4", "").lower(),
+            adapter.get("npcap_device", "").lower(),
+        }:
+            return adapter
+    return {}
+
+
+def _dashboard_access_lines(config: DashboardConfig, port: int, adapter: Dict[str, str]) -> List[str]:
+    lines = [f"  Dashboard (local)    : http://127.0.0.1:{port}"]
+    if adapter:
+        lines.append(
+            "  Capture interface   : "
+            f"{adapter.get('name') or 'Selected adapter'}"
+            + (f" | {adapter.get('ipv4')}" if adapter.get("ipv4") else "")
+        )
+    if config.production_mode and config.oidc_configured:
+        lines.extend([
+            f"  Dashboard (HTTPS)   : {config.public_base_url}",
+            "  Access path         : Authenticated HTTPS reverse proxy; app remains loopback-bound",
+        ])
+    else:
+        lines.append("  Dashboard (LAN)     : Disabled until authenticated HTTPS proxy is configured")
+        if adapter.get("ipv4"):
+            lines.append(f"  Capture NIC IP      : {adapter['ipv4']} (not a dashboard URL)")
+    return lines
 
 
 def _print_startup_header() -> None:
@@ -379,11 +420,22 @@ def main() -> int:
 
     _print_startup_header()
     suricata_msg = "NOT STARTED"
+    capture_adapter: Dict[str, str] = {}
     if not args.no_suricata:
         try:
             interface = args.interface
             if interface is None:
-                interface = _select_capture_interface(orchestrator.suricata.list_interfaces())
+                interfaces = orchestrator.suricata.list_interfaces()
+                interface = _select_capture_interface(interfaces)
+            else:
+                try:
+                    interfaces = orchestrator.suricata.list_interfaces()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    interfaces = []
+                    print(
+                        "  Capture interface details unavailable "
+                        f"({type(exc).__name__}); trying the requested adapter."
+                    )
             if not interface:
                 print("\n  Startup cancelled. No system layers were started.")
                 _cleanup()
@@ -391,6 +443,11 @@ def main() -> int:
             res = orchestrator.start_live_suricata(interface=interface)
             if not res.get("running"):
                 raise RuntimeError(res.get("message") or "Suricata did not remain running.")
+            capture_adapter = _capture_adapter(
+                interfaces,
+                interface,
+                str(res.get("device") or ""),
+            )
             suricata_msg = f"LIVE (PID={res.get('pid')}, device={res.get('device')})"
         except KeyboardInterrupt:
             print("\n  Startup cancelled by operator.")
@@ -412,6 +469,8 @@ def main() -> int:
     print("  Layer 4 (Fusion)     : Live decision fusion")
     print("  Layer 5 (Async XAI)  : Live role-aware explanations")
     print(f"  Layer 6 (SOC UI)     : http://{args.host}:{args.port}")
+    for line in _dashboard_access_lines(dash_cfg, args.port, capture_adapter):
+        print(line)
     print(
         "  Capture mode         : LIVE (no PCAP replay)"
         if not args.no_suricata

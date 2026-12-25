@@ -21,7 +21,7 @@ HIGH_SEVERITY_BLOCKABLE_CLASSES = frozenset({
 
 _SURICATA_KEYWORD_MAP = (
     (("lateral", "smb", "psexec", "wmi", "dcerpc", "pass-the-hash"), "lateral-movement"),
-    (("brute", "ssh", "rdp", "ftp", "login", "credential", "auth"), "brute-force"),
+    (("brute", "login", "credential", "auth"), "brute-force"),
     (("sql", "sqli", "xss", "http", "web", "cgi", "php", "uri", "rce", "exploit"), "web-attack"),
     (("scan", "nmap", "masscan", "recon", "sweep", "portscan"), "reconnaissance"),
     (("probe", "banner", "enum", "fingerprint", "info"), "service-probe"),

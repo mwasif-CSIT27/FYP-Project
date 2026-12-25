@@ -74,6 +74,26 @@ class TestIngestionLayer(unittest.TestCase):
         acked = broker.ack(cfg.flow_stream, cfg.consumer_group, [batch[0].message_id])
         self.assertEqual(acked, 1)
 
+    def test_redis_broker_recovers_unacked_message_for_another_consumer(self):
+        fake_client = fakeredis.FakeRedis(decode_responses=True)
+        cfg = IngestionConfig(backend="redis", stream_claim_idle_ms=0)
+        broker = RedisStreamBroker(cfg, redis_client=fake_client)
+        broker.publish(cfg.flow_stream, {"flow_id": 43})
+
+        first_delivery = broker.read_batch(
+            cfg.flow_stream, cfg.consumer_group, "worker-1", count=1, block_ms=0
+        )
+        recovered = broker.read_batch(
+            cfg.flow_stream, cfg.consumer_group, "worker-2", count=1, block_ms=0
+        )
+
+        self.assertEqual(len(first_delivery), 1)
+        self.assertEqual([message.message_id for message in recovered], [first_delivery[0].message_id])
+        self.assertEqual(
+            broker.ack(cfg.flow_stream, cfg.consumer_group, [recovered[0].message_id]),
+            1,
+        )
+
     def test_memory_stream_broker_contract(self):
         cfg = IngestionConfig(backend="memory", stream_maxlen=100)
         broker = MemoryStreamBroker(cfg)
@@ -87,6 +107,25 @@ class TestIngestionLayer(unittest.TestCase):
         self.assertEqual(broker.ack(cfg.flow_stream, cfg.consumer_group, [batch[0].message_id]), 1)
         # Empty read respects timeout and returns []
         self.assertEqual(broker.read_batch(cfg.flow_stream, cfg.consumer_group, cfg.consumer_name, count=10, block_ms=5), [])
+
+    def test_memory_broker_recovers_unacked_message_for_another_consumer(self):
+        cfg = IngestionConfig(backend="memory", stream_claim_idle_ms=0)
+        broker = MemoryStreamBroker(cfg)
+        broker.publish(cfg.flow_stream, {"flow_id": 78})
+
+        first_delivery = broker.read_batch(
+            cfg.flow_stream, cfg.consumer_group, "worker-1", count=1, block_ms=0
+        )
+        recovered = broker.read_batch(
+            cfg.flow_stream, cfg.consumer_group, "worker-2", count=1, block_ms=0
+        )
+
+        self.assertEqual(len(first_delivery), 1)
+        self.assertEqual([message.message_id for message in recovered], [first_delivery[0].message_id])
+        self.assertEqual(
+            broker.ack(cfg.flow_stream, cfg.consumer_group, [recovered[0].message_id]),
+            1,
+        )
 
     def test_create_broker_auto_fallback_and_strict_redis_error(self):
         unreachable_url = "redis://127.0.0.1:6399/0"
@@ -174,6 +213,9 @@ class TestIngestionLayer(unittest.TestCase):
         self.assertEqual(metrics["flows_published"], 1)
         self.assertEqual(metrics["ignored_events"], 2)
         self.assertEqual(metrics["errors"], 0)
+        self.assertGreater(metrics["max_latency_ms"], 0)
+        self.assertGreaterEqual(metrics["avg_latency_ms"], 0)
+        self.assertLessEqual(metrics["avg_latency_ms"], metrics["max_latency_ms"])
 
         batch = broker.read_batch(cfg.flow_stream, cfg.consumer_group, cfg.consumer_name, count=10, block_ms=10)
         self.assertEqual(len(batch), 1)

@@ -30,6 +30,53 @@ class TestSystemLauncher(unittest.TestCase):
             )
         self.assertEqual(selected, "")
 
+    def test_capture_adapter_uses_the_started_npcap_device(self):
+        adapters = [
+            {
+                "name": "Wi-Fi",
+                "description": "Wireless adapter",
+                "ipv4": "192.168.1.9",
+                "npcap_device": r"\Device\NPF_{wifi}",
+            },
+            {
+                "name": "Ethernet",
+                "description": "Wired adapter",
+                "ipv4": "192.168.1.10",
+                "npcap_device": r"\Device\NPF_{ethernet}",
+            },
+        ]
+        selected = launcher._capture_adapter(
+            adapters, "Wi-Fi", r"\Device\NPF_{ethernet}"
+        )
+        self.assertEqual(selected["name"], "Ethernet")
+        self.assertEqual(selected["ipv4"], "192.168.1.10")
+
+    def test_dashboard_addresses_keep_unconfigured_lan_access_disabled(self):
+        lines = launcher._dashboard_access_lines(
+            SimpleNamespace(production_mode=False),
+            8000,
+            {"name": "Wi-Fi", "ipv4": "192.168.1.9"},
+        )
+        self.assertIn("  Dashboard (local)    : http://127.0.0.1:8000", lines)
+        self.assertIn(
+            "  Dashboard (LAN)     : Disabled until authenticated HTTPS proxy is configured",
+            lines,
+        )
+        self.assertIn("  Capture NIC IP      : 192.168.1.9 (not a dashboard URL)", lines)
+
+    def test_dashboard_prints_configured_authenticated_https_endpoint(self):
+        lines = launcher._dashboard_access_lines(
+            SimpleNamespace(
+                production_mode=True,
+                oidc_configured=True,
+                public_base_url="https://soc.example.internal",
+            ),
+            8000,
+            {},
+        )
+        self.assertIn("  Dashboard (HTTPS)   : https://soc.example.internal", lines)
+        self.assertTrue(any("app remains loopback-bound" in line for line in lines))
+
     def test_empty_adapter_list_fails_clearly(self):
         with self.assertRaisesRegex(RuntimeError, "No active capture interfaces"):
             launcher._select_capture_interface([])

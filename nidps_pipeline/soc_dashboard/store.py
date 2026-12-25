@@ -245,6 +245,29 @@ class SIEMStore:
                     expires_at DOUBLE PRECISION NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
+
+                CREATE TABLE IF NOT EXISTS local_manager_account (
+                    account_id SMALLINT PRIMARY KEY CHECK (account_id = 1),
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_user_accounts (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('tier1', 'tier2')),
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS incident_cases (
+                    decision_id TEXT PRIMARY KEY,
+                    flow_id BIGINT,
+                    status TEXT NOT NULL CHECK (status IN ('new', 'escalated', 'closed', 'resolved')),
+                    note TEXT NOT NULL,
+                    updated_by TEXT NOT NULL,
+                    updated_role TEXT NOT NULL CHECK (updated_role IN ('tier1', 'tier2', 'tier3')),
+                    updated_at DOUBLE PRECISION NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_incident_cases_status ON incident_cases(status, updated_at DESC);
                 """
             )
             self._conn.execute(
@@ -296,6 +319,141 @@ class SIEMStore:
     @staticmethod
     def _auth_session_hash(session_token: str) -> str:
         return hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+
+    def get_local_manager_account(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username, password_hash, created_at FROM local_manager_account WHERE account_id = 1"
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def create_local_manager_account(self, username: str, password_hash: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                INSERT INTO local_manager_account (account_id, username, password_hash, created_at)
+                VALUES (1, %s, %s, %s)
+                ON CONFLICT (account_id) DO NOTHING
+                RETURNING account_id
+                """,
+                (username, password_hash, time.time()),
+            ).fetchone()
+            self._conn.commit()
+            return row is not None
+
+    def get_local_user_account(self, username: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username, password_hash, role, created_at "
+                "FROM local_user_accounts WHERE LOWER(username) = LOWER(%s)",
+                (username.strip(),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def create_local_user_account(
+        self,
+        username: str,
+        password_hash: str,
+        role: str,
+    ) -> bool:
+        normalized_role = role.strip().lower()
+        if normalized_role not in {"tier1", "tier2"}:
+            raise ValueError("Local analyst accounts must use Tier-1 or Tier-2.")
+        clean_username = username.strip()
+        now = time.time()
+        with self._lock:
+            manager = self._conn.execute(
+                "SELECT 1 FROM local_manager_account WHERE LOWER(username) = LOWER(%s)",
+                (clean_username,),
+            ).fetchone()
+            existing = self._conn.execute(
+                "SELECT 1 FROM local_user_accounts WHERE LOWER(username) = LOWER(%s)",
+                (clean_username,),
+            ).fetchone()
+            if manager is not None or existing is not None:
+                return False
+            row = self._conn.execute(
+                """
+                INSERT INTO local_user_accounts (username, password_hash, role, created_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
+                RETURNING username
+                """,
+                (clean_username, password_hash, normalized_role, now),
+            ).fetchone()
+            self._conn.commit()
+        return row is not None
+
+    def list_local_user_accounts(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT username, role, created_at FROM local_user_accounts "
+                "ORDER BY created_at, username"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_cases(self, limit: int = 500) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT decision_id, flow_id, status, note, updated_by, updated_role, updated_at "
+                "FROM incident_cases ORDER BY updated_at DESC LIMIT %s",
+                (max(1, min(2000, int(limit))),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_case(
+        self,
+        decision_id: str,
+        flow_id: Optional[int],
+        status: str,
+        note: str,
+        updated_by: str,
+        updated_role: str,
+    ) -> Dict[str, Any]:
+        normalized_status = status.strip().lower()
+        normalized_role = updated_role.strip().lower()
+        if normalized_status not in {"new", "escalated", "closed", "resolved"}:
+            raise ValueError("Unsupported incident case status.")
+        if normalized_role not in {"tier1", "tier2", "tier3"}:
+            raise ValueError("Unsupported incident case role.")
+        now = time.time()
+        clean_note = note.strip()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO incident_cases (
+                    decision_id, flow_id, status, note, updated_by, updated_role, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (decision_id) DO UPDATE SET
+                    flow_id = EXCLUDED.flow_id,
+                    status = EXCLUDED.status,
+                    note = EXCLUDED.note,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_role = EXCLUDED.updated_role,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (decision_id, flow_id, normalized_status, clean_note, updated_by, normalized_role, now),
+            )
+            self._insert_event_log_locked(
+                now,
+                "system",
+                "INFO",
+                "case_management",
+                "case_status_updated",
+                f"Incident case status changed to {normalized_status}.",
+                str(flow_id) if flow_id is not None else None,
+                {"decision_id": decision_id, "status": normalized_status, "role": normalized_role},
+            )
+            self._conn.commit()
+        return {
+            "decision_id": decision_id,
+            "flow_id": flow_id,
+            "status": normalized_status,
+            "note": clean_note,
+            "updated_by": updated_by,
+            "updated_role": normalized_role,
+            "updated_at": now,
+        }
 
     def load_auth_session(self, session_token: str) -> Optional[Dict[str, Any]]:
         session_hash = self._auth_session_hash(session_token)
@@ -672,42 +830,28 @@ class SIEMStore:
     def list_decisions(
         self,
         limit: int = 100,
+        offset: int = 0,
+        since_seconds: Optional[int] = None,
         severity: Optional[str] = None,
         verdict: Optional[str] = None,
         proto: Optional[str] = None,
         search: Optional[str] = None,
         threats_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        clauses: List[str] = []
-        params: List[Any] = []
-        if threats_only:
-            clauses.append("UPPER(final_verdict) != 'BENIGN'")
-        if severity:
-            clauses.append("UPPER(severity) = UPPER(%s)")
-            params.append(severity.strip())
-        if verdict:
-            clauses.append("UPPER(final_verdict) = UPPER(%s)")
-            params.append(verdict.strip())
-        if proto:
-            clauses.append("UPPER(proto) = UPPER(%s)")
-            params.append(proto.strip())
-        if search:
-            like = f"%{search.strip()}%"
-            clauses.append(
-                "(src_ip LIKE %s OR dst_ip LIKE %s OR canonical_attack_class LIKE %s OR final_verdict LIKE %s)"
-            )
-            params.extend([like, like, like, like])
-
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        where_sql, params = self._decision_filters(
+            since_seconds, severity, verdict, proto, search, threats_only
+        )
         sql = f"""
             SELECT d.*, (x.decision_id IS NOT NULL) AS has_xai
             FROM decisions d
             LEFT JOIN xai_bundles x ON d.decision_id = x.decision_id
             {where_sql}
-            ORDER BY d.created_at DESC
+            ORDER BY d.created_at DESC, d.decision_id DESC
             LIMIT %s
+            OFFSET %s
         """
         params.append(max(1, min(500, int(limit))))
+        params.append(max(0, int(offset)))
 
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -735,6 +879,58 @@ class SIEMStore:
                 "created_at": r["created_at"],
             })
         return results
+
+    def count_decisions(
+        self,
+        since_seconds: Optional[int] = None,
+        severity: Optional[str] = None,
+        verdict: Optional[str] = None,
+        proto: Optional[str] = None,
+        search: Optional[str] = None,
+        threats_only: bool = False,
+    ) -> int:
+        where_sql, params = self._decision_filters(
+            since_seconds, severity, verdict, proto, search, threats_only
+        )
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) AS total FROM decisions d {where_sql}",
+                params,
+            ).fetchone()
+        return int(row["total"])
+
+    @staticmethod
+    def _decision_filters(
+        since_seconds: Optional[int],
+        severity: Optional[str],
+        verdict: Optional[str],
+        proto: Optional[str],
+        search: Optional[str],
+        threats_only: bool,
+    ) -> Tuple[str, List[Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since_seconds is not None:
+            clauses.append("d.created_at >= %s")
+            params.append(time.time() - max(0, int(since_seconds)))
+        if threats_only:
+            clauses.append("UPPER(d.final_verdict) != 'BENIGN'")
+        if severity:
+            clauses.append("UPPER(d.severity) = UPPER(%s)")
+            params.append(severity.strip())
+        if verdict:
+            clauses.append("UPPER(d.final_verdict) = UPPER(%s)")
+            params.append(verdict.strip())
+        if proto:
+            clauses.append("UPPER(d.proto) = UPPER(%s)")
+            params.append(proto.strip())
+        if search:
+            like = f"%{search.strip()}%"
+            clauses.append(
+                "(d.src_ip LIKE %s OR d.dst_ip LIKE %s OR d.canonical_attack_class LIKE %s OR d.final_verdict LIKE %s)"
+            )
+            params.extend([like, like, like, like])
+        return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
 
     def get_decision_detail(self, decision_id: str, role: str = "tier1") -> Optional[Dict[str, Any]]:
         role_norm = role.lower().strip()
@@ -1078,59 +1274,57 @@ class SIEMStore:
         window_sec = int(since_seconds) if since_seconds is not None else 24 * 60 * 60
         since_24h = now - window_sec
         with self._lock:
-            total = self._conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
-            non_benign = self._conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE final_verdict != 'BENIGN'"
-            ).fetchone()[0]
-            critical = self._conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE severity = 'CRITICAL'"
-            ).fetchone()[0]
-            high = self._conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE severity = 'HIGH'"
-            ).fetchone()[0]
-            medium = self._conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE severity = 'MEDIUM'"
-            ).fetchone()[0]
-            conflicts = self._conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE conflict_resolved = 1"
-            ).fetchone()[0]
+            decision_stats = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE final_verdict != 'BENIGN') AS active_alerts,
+                    COUNT(*) FILTER (WHERE severity = 'CRITICAL') AS critical_count,
+                    COUNT(*) FILTER (WHERE severity = 'HIGH') AS high_count,
+                    COUNT(*) FILTER (WHERE severity = 'MEDIUM') AS medium_count,
+                    COUNT(*) FILTER (WHERE conflict_resolved = 1) AS conflicts_resolved,
+                    COALESCE(AVG(fusion_ms) FILTER (WHERE fusion_ms >= 0 AND fusion_ms < 5000), 0.0) AS avg_fusion_ms,
+                    COUNT(*) FILTER (WHERE created_at >= %s) AS recent_decisions,
+                    COUNT(*) FILTER (
+                        WHERE created_at >= %s AND final_verdict != 'BENIGN'
+                    ) AS recent_threats,
+                    COUNT(*) FILTER (
+                        WHERE created_at >= %s AND severity IN ('CRITICAL', 'HIGH')
+                    ) AS recent_high_critical,
+                    COUNT(*) FILTER (
+                        WHERE created_at >= %s AND final_verdict = 'ZERO_DAY_SUSPECT'
+                    ) AS recent_anomaly_reviews,
+                    COALESCE(
+                        AVG(fusion_ms) FILTER (
+                            WHERE created_at >= %s AND fusion_ms >= 0 AND fusion_ms < 5000
+                        ),
+                        0.0
+                    ) AS recent_avg_fusion_ms
+                FROM decisions
+                """,
+                (since_24h, since_24h, since_24h, since_24h, since_24h),
+            ).fetchone()
             active_rules = self._conn.execute(
                 "SELECT COUNT(*) FROM enforced_rules WHERE status = 'ACTIVE' AND expires_at > %s",
                 (now,),
             ).fetchone()[0]
             feedback_cnt = self._conn.execute("SELECT COUNT(*) FROM analyst_feedback").fetchone()[0]
-            avg_fusion = self._conn.execute(
-                "SELECT COALESCE(AVG(CASE WHEN fusion_ms >= 0 AND fusion_ms < 5000 THEN fusion_ms END), 0.0) FROM decisions"
-            ).fetchone()[0]
-            recent = self._conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS decisions,
-                    COALESCE(SUM(CASE WHEN final_verdict != 'BENIGN' THEN 1 ELSE 0 END), 0) AS threats,
-                    COALESCE(SUM(CASE WHEN severity IN ('CRITICAL', 'HIGH') THEN 1 ELSE 0 END), 0) AS high_critical,
-                    COALESCE(SUM(CASE WHEN final_verdict = 'ZERO_DAY_SUSPECT' THEN 1 ELSE 0 END), 0) AS anomaly_reviews,
-                    COALESCE(AVG(CASE WHEN fusion_ms >= 0 AND fusion_ms < 5000 THEN fusion_ms END), 0.0) AS avg_fusion_ms
-                FROM decisions
-                WHERE created_at >= %s
-                """,
-                (since_24h,),
-            ).fetchone()
 
         return {
-            "total_flows": int(total),
-            "active_alerts": int(non_benign),
-            "critical_count": int(critical),
-            "high_count": int(high),
-            "medium_count": int(medium),
-            "conflicts_resolved": int(conflicts),
+            "total_flows": int(decision_stats["total"]),
+            "active_alerts": int(decision_stats["active_alerts"]),
+            "critical_count": int(decision_stats["critical_count"]),
+            "high_count": int(decision_stats["high_count"]),
+            "medium_count": int(decision_stats["medium_count"]),
+            "conflicts_resolved": int(decision_stats["conflicts_resolved"]),
             "active_ips_rules": int(active_rules),
             "analyst_feedback_count": int(feedback_cnt),
-            "avg_fusion_ms": round(float(avg_fusion or 0.0), 3),
-            "decisions_last_24h": int(recent["decisions"]),
-            "threat_decisions_last_24h": int(recent["threats"]),
-            "high_critical_last_24h": int(recent["high_critical"]),
-            "anomaly_reviews_last_24h": int(recent["anomaly_reviews"]),
-            "avg_fusion_ms_last_24h": round(float(recent["avg_fusion_ms"] or 0.0), 3),
+            "avg_fusion_ms": round(float(decision_stats["avg_fusion_ms"] or 0.0), 3),
+            "decisions_last_24h": int(decision_stats["recent_decisions"]),
+            "threat_decisions_last_24h": int(decision_stats["recent_threats"]),
+            "high_critical_last_24h": int(decision_stats["recent_high_critical"]),
+            "anomaly_reviews_last_24h": int(decision_stats["recent_anomaly_reviews"]),
+            "avg_fusion_ms_last_24h": round(float(decision_stats["recent_avg_fusion_ms"] or 0.0), 3),
         }
 
     @staticmethod
@@ -1292,15 +1486,20 @@ class SIEMStore:
                 """,
                 (cutoff,),
             ).fetchall()
+            timeline_window = max(60, int(since_seconds) if since_seconds is not None else 86400)
+            timeline_start = now - timeline_window
+            timeline_bucket_seconds = timeline_window / 12
             timeline_rows = self._conn.execute(
-                f"""
-                SELECT created_at, final_verdict
+                """
+                SELECT FLOOR((created_at - %s) / %s)::INTEGER AS bucket_index,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN final_verdict = 'BENIGN' THEN 1 ELSE 0 END) AS benign
                 FROM decisions
-                WHERE {time_clause}
-                ORDER BY created_at DESC
-                LIMIT 120
+                WHERE created_at >= %s AND created_at <= %s
+                GROUP BY bucket_index
+                ORDER BY bucket_index
                 """,
-                (cutoff,),
+                (timeline_start, timeline_bucket_seconds, timeline_start, now),
             ).fetchall()
 
         sev_map = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "INFO": 0}
@@ -1339,20 +1538,23 @@ class SIEMStore:
             if sev_rank.get(r["severity"], 0) > sev_rank.get(mitre_agg[tid]["max_severity"], 0):
                 mitre_agg[tid]["max_severity"] = r["severity"]
 
-        # Build up to 12 chronological buckets for the live pulse chart
-        timeline_list = list(reversed(timeline_rows))
+        timeline_by_bucket = {
+            int(row["bucket_index"]): (
+                int(row["total"] or 0),
+                int(row["benign"] or 0),
+            )
+            for row in timeline_rows
+        }
+        label_format = "%b %d %H:%M" if timeline_window > 86400 else "%H:%M"
         buckets: List[Dict[str, Any]] = []
-        if timeline_list:
-            chunk_size = max(1, (len(timeline_list) + 11) // 12)
-            for idx in range(0, len(timeline_list), chunk_size):
-                chunk = timeline_list[idx : idx + chunk_size]
-                alerts_in_chunk = sum(1 for item in chunk if item["final_verdict"] != "BENIGN")
-                benign_in_chunk = len(chunk) - alerts_in_chunk
-                buckets.append({
-                    "label": time.strftime("%H:%M:%S", time.localtime(chunk[-1]["created_at"])),
-                    "alerts": alerts_in_chunk,
-                    "benign": benign_in_chunk,
-                })
+        for bucket_index in range(12):
+            total, benign = timeline_by_bucket.get(bucket_index, (0, 0))
+            bucket_end = timeline_start + (bucket_index + 1) * timeline_bucket_seconds
+            buckets.append({
+                "label": time.strftime(label_format, time.localtime(bucket_end)),
+                "alerts": total - benign,
+                "benign": benign,
+            })
 
         top_ips_list = [
             {

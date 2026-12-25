@@ -29,6 +29,12 @@ class StreamMessage:
     payload: Dict[str, Any]
 
 
+@dataclass
+class _PendingDelivery:
+    message: StreamMessage
+    delivered_at: float
+
+
 class StreamBroker:
     """Abstract interface for Layer 2 stream brokers."""
 
@@ -64,7 +70,7 @@ class StreamBroker:
 
 
 class RedisStreamBroker(StreamBroker):
-    """Production Redis Streams broker (`XADD`, `XGROUP CREATE`, `XREADGROUP`, `XACK`)."""
+    """Production Redis Streams broker with idle pending-message recovery."""
 
     backend_name = "redis"
 
@@ -92,6 +98,8 @@ class RedisStreamBroker(StreamBroker):
                 config.redis_url,
                 **connection_options,
             )
+        self._claim_lock = threading.Lock()
+        self._claim_cursors: Dict[Tuple[str, str], str] = {}
 
     def publish(self, stream: str, payload: Dict[str, Any]) -> str:
         serialized = json.dumps(payload, separators=(",", ":"), default=str)
@@ -119,26 +127,61 @@ class RedisStreamBroker(StreamBroker):
         block_ms: int = 25,
     ) -> List[StreamMessage]:
         self.ensure_group(stream, group)
-        raw = self.client.xreadgroup(
-            groupname=group,
-            consumername=consumer,
-            streams={stream: ">"},
-            count=count,
-            block=block_ms if block_ms and block_ms > 0 else None,
-        )
         messages: List[StreamMessage] = []
-        if not raw:
-            return messages
+        cursor_key = (stream, group)
+        with self._claim_lock:
+            start_id = self._claim_cursors.get(cursor_key, "0-0")
+            claimed = self.client.xautoclaim(
+                name=stream,
+                groupname=group,
+                consumername=consumer,
+                min_idle_time=self.config.stream_claim_idle_ms,
+                start_id=start_id,
+                count=count,
+            )
+            next_id = claimed[0]
+            self._claim_cursors[cursor_key] = (
+                next_id.decode("utf-8") if isinstance(next_id, bytes) else str(next_id)
+            )
+            deleted_ids = claimed[2] if len(claimed) > 2 else ()
+            if deleted_ids:
+                logger.error(
+                    "Redis trimmed %s pending messages from stream %s consumer group %s: %s",
+                    len(deleted_ids),
+                    stream,
+                    group,
+                    deleted_ids,
+                )
+            messages.extend(self._decode_entries(stream, claimed[1]))
 
-        for stream_key, entries in raw:
-            stream_name = stream_key.decode("utf-8") if isinstance(stream_key, bytes) else str(stream_key)
-            for raw_id, fields in entries:
-                msg_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-                raw_data = fields.get("data") if "data" in fields else fields.get(b"data")
-                if isinstance(raw_data, bytes):
-                    raw_data = raw_data.decode("utf-8")
-                payload = json.loads(raw_data) if raw_data else {}
-                messages.append(StreamMessage(message_id=msg_id, stream=stream_name, payload=payload))
+        remaining = count - len(messages)
+        if remaining > 0:
+            raw = self.client.xreadgroup(
+                groupname=group,
+                consumername=consumer,
+                streams={stream: ">"},
+                count=remaining,
+                block=block_ms if block_ms and block_ms > 0 else None,
+            )
+            for stream_key, entries in raw or ():
+                stream_name = (
+                    stream_key.decode("utf-8")
+                    if isinstance(stream_key, bytes)
+                    else str(stream_key)
+                )
+                messages.extend(self._decode_entries(stream_name, entries))
+        return messages
+
+    @staticmethod
+    def _decode_entries(stream: str, entries: Any) -> List[StreamMessage]:
+        messages: List[StreamMessage] = []
+        for raw_id, fields in entries:
+            msg_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
+            raw_data = fields.get("data") if "data" in fields else fields.get(b"data")
+            if isinstance(raw_data, bytes):
+                raw_data = raw_data.decode("utf-8")
+            payload = json.loads(raw_data) if raw_data else {}
+            messages.append(StreamMessage(message_id=msg_id, stream=stream, payload=payload))
         return messages
 
     def ack(self, stream: str, group: str, message_ids: List[str]) -> int:
@@ -190,7 +233,7 @@ class MemoryStreamBroker(StreamBroker):
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._streams: Dict[str, Deque[StreamMessage]] = {}
-        self._pending: Dict[Tuple[str, str], Dict[str, StreamMessage]] = defaultdict(dict)
+        self._pending: Dict[Tuple[str, str], Dict[str, _PendingDelivery]] = defaultdict(dict)
         self._pubsub_subscribers: Dict[str, List[Deque[Dict[str, Any]]]] = defaultdict(list)
         self._seq = 0
 
@@ -225,16 +268,28 @@ class MemoryStreamBroker(StreamBroker):
         deadline = time.monotonic() + (max(0, block_ms) / 1000.0)
         with self._cond:
             q = self._get_deque(stream)
-            while not q:
+            pending_map = self._pending[(stream, group)]
+            now = time.monotonic()
+            batch: List[StreamMessage] = []
+            for pending in pending_map.values():
+                if now - pending.delivered_at < self.config.stream_claim_idle_ms / 1000.0:
+                    continue
+                pending.delivered_at = now
+                batch.append(pending.message)
+                if len(batch) >= count:
+                    return batch
+
+            while not q and not batch:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
                 self._cond.wait(timeout=remaining)
-            batch: List[StreamMessage] = []
-            pending_map = self._pending[(stream, group)]
             while q and len(batch) < count:
                 msg = q.popleft()
-                pending_map[msg.message_id] = msg
+                pending_map[msg.message_id] = _PendingDelivery(
+                    message=msg,
+                    delivered_at=time.monotonic(),
+                )
                 batch.append(msg)
             return batch
 

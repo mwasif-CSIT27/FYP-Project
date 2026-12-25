@@ -34,11 +34,14 @@ class DashboardConfig:
     environment: str = os.environ.get("NIDPS_ENVIRONMENT", "development").strip().lower()
     host: str = os.environ.get("NIDPS_DASHBOARD_HOST", "127.0.0.1")
     port: int = int(os.environ.get("NIDPS_DASHBOARD_PORT", "8000"))
+    local_manager_auth_enabled: Optional[bool] = None
     public_base_url: str = os.environ.get("NIDPS_PUBLIC_BASE_URL", "").strip().rstrip("/")
     entra_tenant_id: str = os.environ.get("NIDPS_ENTRA_TENANT_ID", "").strip()
     entra_client_id: str = os.environ.get("NIDPS_ENTRA_CLIENT_ID", "").strip()
     entra_client_secret: str = os.environ.get("NIDPS_ENTRA_CLIENT_SECRET", "")
     ingest_token: str = os.environ.get("NIDPS_INGEST_TOKEN", "")
+    google_ai_studio_api_key: str = os.environ.get("GOOGLE_AI_STUDIO_API_KEY", "").strip()
+    gemini_model: str = os.environ.get("NIDPS_GEMINI_MODEL", "gemini-flash-latest").strip()
     session_ttl_seconds: int = int(os.environ.get("NIDPS_SESSION_TTL_SECONDS", "28800"))
     allow_unauthenticated_local_actions: bool = (
         os.environ.get("NIDPS_ALLOW_UNAUTHENTICATED_LOCAL_ACTIONS", "").strip().lower()
@@ -76,6 +79,10 @@ class DashboardConfig:
         self.environment = self.environment.strip().lower()
         if self.environment not in {"development", "production"}:
             raise ValueError("environment must be 'development' or 'production'.")
+        if self.local_manager_auth_enabled is None:
+            self.local_manager_auth_enabled = self.environment != "production"
+        if self.environment == "production" and self.local_manager_auth_enabled:
+            raise ValueError("Local SOC Manager credentials are disabled in production; use Entra OIDC.")
         pg_explicit = any(
             value is not None
             for value in (self.db_host, self.db_port, self.db_name, self.db_user, self.db_password)

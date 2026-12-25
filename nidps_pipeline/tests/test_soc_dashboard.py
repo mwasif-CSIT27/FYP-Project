@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -7,7 +9,7 @@ import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import fakeredis
 import psycopg2
@@ -78,6 +80,7 @@ from soc_dashboard import (
     create_app,
 )
 from soc_dashboard.backup import create_scheduled_backup
+from soc_dashboard.gemini_xai import build_explanation_input, explain_with_gemini
 from suricata_layer import SuricataConfig, SuricataEngine
 
 
@@ -131,6 +134,7 @@ class TestSOCDashboard(unittest.TestCase):
             db_name=self.scratch_db,
             validate_suricata_on_approve=False,
             allow_unauthenticated_local_actions=True,
+            local_manager_auth_enabled=False,
             log_retention_days=30,
         )
         self.ing_cfg = IngestionConfig(backend="redis")
@@ -232,6 +236,10 @@ class TestSOCDashboard(unittest.TestCase):
             try:
                 self.assertEqual(client.get("/").status_code, 303)
                 self.assertEqual(client.get("/api/alerts").status_code, 401)
+                session_status = client.get("/api/session")
+                self.assertEqual(session_status.status_code, 200)
+                self.assertTrue(session_status.json()["auth_required"])
+                self.assertFalse(session_status.json()["authenticated"])
 
                 session_token = "server-side-tier1-session"
                 csrf_token = "session-csrf-token"
@@ -451,6 +459,243 @@ class TestSOCDashboard(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.orch.dashboard_config.allow_unauthenticated_local_actions = True
 
+    def test_local_manager_first_run_setup_login_and_request_protection(self):
+        self.dash_cfg.local_manager_auth_enabled = True
+        setup_origin = {"Origin": "http://testserver"}
+
+        setup_status = self.client.get("/api/session").json()
+        self.assertTrue(setup_status["setup_required"])
+        self.assertEqual(self.client.get("/api/health").status_code, 401)
+        credentials = {
+            "username": "soc.manager",
+            "password": "a-strong-local-manager-password",
+            "password_confirmation": "a-strong-local-manager-password",
+        }
+        self.assertEqual(
+            self.client.post("/auth/local-setup", json=credentials).status_code,
+            403,
+        )
+        mismatch = dict(credentials, password_confirmation="different-strong-password")
+        self.assertEqual(
+            self.client.post("/auth/local-setup", json=mismatch, headers=setup_origin).status_code,
+            400,
+        )
+
+        setup = self.client.post(
+            "/auth/local-setup",
+            json=credentials,
+            headers=setup_origin,
+        )
+        self.assertEqual(setup.status_code, 200)
+        account = self.orch.store.get_local_manager_account()
+        self.assertIsNotNone(account)
+        self.assertNotIn(credentials["password"], account["password_hash"])
+        self.assertEqual(self.client.get("/api/health").status_code, 200)
+        self.assertEqual(
+            self.client.post("/auth/local-setup", json=credentials, headers=setup_origin).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.post("/auth/logout", headers=setup_origin).status_code,
+            403,
+        )
+        csrf = setup.json()["csrf_token"]
+        logout = self.client.post(
+            "/auth/logout",
+            headers=dict(setup_origin, **{"X-CSRF-Token": csrf}),
+        )
+        self.assertEqual(logout.status_code, 200)
+        self.assertEqual(logout.json()["logout_url"], "")
+        self.assertEqual(self.client.get("/api/health").status_code, 401)
+
+        bad_login = self.client.post(
+            "/auth/local-login",
+            json={"username": credentials["username"], "password": "incorrect-password"},
+            headers=setup_origin,
+        )
+        self.assertEqual(bad_login.status_code, 401)
+        login = self.client.post(
+            "/auth/local-login",
+            json={"username": credentials["username"], "password": credentials["password"]},
+            headers=setup_origin,
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(self.client.get("/api/session").json()["user"]["role"], "tier3")
+        with patch.object(
+            self.orch.suricata,
+            "list_interfaces",
+            return_value=[{"name": "Ethernet", "ipv4": "192.0.2.10"}],
+        ):
+            interfaces = self.client.get("/api/suricata/interfaces")
+        self.assertEqual(interfaces.status_code, 200)
+        self.assertEqual(interfaces.json()["items"][0]["name"], "Ethernet")
+        with patch.object(
+            self.orch.suricata,
+            "list_interfaces",
+            side_effect=subprocess.TimeoutExpired("powershell", 15),
+        ):
+            interface_error = self.client.get("/api/suricata/interfaces")
+        self.assertEqual(interface_error.status_code, 503)
+        self.assertIn("Could not load active capture interfaces", interface_error.json()["detail"])
+
+        junior = {
+            "username": "junior.one",
+            "role": "tier1",
+            "password": "a-strong-junior-password",
+            "password_confirmation": "a-strong-junior-password",
+        }
+        expert = {
+            "username": "expert.one",
+            "role": "tier2",
+            "password": "a-strong-expert-password",
+            "password_confirmation": "a-strong-expert-password",
+        }
+        manager_headers = dict(setup_origin, **{"X-CSRF-Token": login.json()["csrf_token"]})
+        self.assertEqual(self.client.post("/api/local-users", json=junior).status_code, 403)
+        self.assertEqual(
+            self.client.post("/api/local-users", json=junior, headers=manager_headers).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/local-users", json=expert, headers=manager_headers).status_code,
+            200,
+        )
+        accounts = self.client.get("/api/local-users").json()["items"]
+        self.assertEqual([item["role"] for item in accounts], ["tier1", "tier2"])
+        self.assertNotIn("password_hash", accounts[0])
+
+        decision = {
+            "decision_id": "managed-case-test",
+            "flow_id": 99001,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "src_ip": "198.51.100.27",
+            "dst_ip": "10.0.0.8",
+            "src_port": 43210,
+            "dst_port": 443,
+            "proto": "TCP",
+            "final_verdict": "KNOWN_ATTACK",
+            "severity": "high",
+            "risk_score": 88,
+            "canonical_attack_class": "web-attack",
+            "recommended_action": "REVIEW",
+            "decision_reason": "Matched suspicious web traffic indicators.",
+            "raw_flow": {"payload": "restricted packet data"},
+            "evidence": {"ml": {"predicted_class": "web-attack"}, "suricata": {"sid": 1, "signature": "test signature"}},
+        }
+        self.orch.store.save_decision(decision)
+        self.orch.store.save_decision({
+            "decision_id": "tier1-hidden-benign",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "src_ip": "192.0.2.15",
+            "dst_ip": "10.0.0.9",
+            "final_verdict": "BENIGN",
+            "severity": "INFO",
+            "risk_score": 0,
+            "canonical_attack_class": "benign",
+        })
+        self.orch.store.save_xai_bundle({
+            "decision_id": decision["decision_id"],
+            "flow_id": decision["flow_id"],
+            "roles": {
+                "tier3": {
+                    "final_verdict": "KNOWN_ATTACK",
+                    "severity": "high",
+                    "risk_score": 88,
+                    "mitre_attack": {"technique_id": "T1190", "technique": "Exploit Public-Facing Application"},
+                    "top_10_feature_attributions": [
+                        {"description": "Unusual HTTP request size", "binary_shap": 0.4, "class_shap": 0.3}
+                    ],
+                    "counterfactual_insight": "A normal request profile would reduce the model score.",
+                },
+                "tier1": {"top_3_shap_drivers": [], "triage_summary": ["Check web-server logs."]},
+                "tier2": {"top_10_feature_attributions": []},
+            },
+        })
+        self.dash_cfg.google_ai_studio_api_key = "test-only-key"
+        with patch(
+            "soc_dashboard.app.explain_with_gemini",
+            new_callable=AsyncMock,
+            return_value="Advisory: review the web-server logs.",
+        ) as explain:
+            explanation = self.client.post(
+                f"/api/alerts/{decision['decision_id']}/plain-english",
+                headers=manager_headers,
+            )
+        self.assertEqual(explanation.status_code, 200)
+        self.assertIn("Advisory", explanation.json()["explanation"])
+        explain_call = explain.await_args
+        self.assertIsNotNone(explain_call)
+        assert explain_call is not None
+        sent_input = explain_call.args[2]
+        self.assertNotIn(decision["src_ip"], json.dumps(sent_input))
+        self.assertNotIn(decision["dst_ip"], json.dumps(sent_input))
+
+        manager_logout = self.client.post(
+            "/auth/logout",
+            headers=dict(setup_origin, **{"X-CSRF-Token": login.json()["csrf_token"]}),
+        )
+        self.assertEqual(manager_logout.status_code, 200)
+        junior_login = self.client.post(
+            "/auth/local-login",
+            json={"username": junior["username"], "password": junior["password"]},
+            headers=setup_origin,
+        )
+        self.assertEqual(junior_login.status_code, 200)
+        self.assertEqual(junior_login.json()["user"]["role"], "tier1")
+        self.assertEqual(self.client.get("/api/local-users").status_code, 403)
+        self.assertEqual(self.client.get("/api/kpis").status_code, 403)
+        self.assertEqual(self.client.get("/api/analytics").status_code, 403)
+        self.assertEqual(self.client.get("/api/logs").status_code, 403)
+        self.assertEqual(self.client.get("/api/rules").status_code, 403)
+        self.assertEqual(self.client.get("/api/alerts/export.csv").status_code, 403)
+        junior_alerts = self.client.get("/api/alerts?threats_only=false").json()["items"]
+        self.assertTrue(junior_alerts)
+        self.assertTrue(all(item["final_verdict"] != "BENIGN" for item in junior_alerts))
+        junior_detail = self.client.get(f"/api/alerts/{decision['decision_id']}").json()
+        self.assertNotIn("raw_flow", junior_detail["decision"])
+        self.assertNotIn("restricted packet data", json.dumps(junior_detail))
+        junior_headers = dict(setup_origin, **{"X-CSRF-Token": junior_login.json()["csrf_token"]})
+        case_url = f"/api/alerts/{decision['decision_id']}/case"
+        self.assertEqual(
+            self.client.post(case_url, json={"status": "resolved", "note": "Not permitted"}, headers=junior_headers).status_code,
+            403,
+        )
+        escalated = self.client.post(
+            case_url,
+            json={"status": "escalated", "note": "Please review the web traffic."},
+            headers=junior_headers,
+        )
+        self.assertEqual(escalated.status_code, 200)
+        self.assertEqual(escalated.json()["case"]["status"], "escalated")
+
+        self.assertEqual(
+            self.client.post(
+                "/auth/logout",
+                headers=dict(setup_origin, **{"X-CSRF-Token": junior_login.json()["csrf_token"]}),
+            ).status_code,
+            200,
+        )
+        expert_login = self.client.post(
+            "/auth/local-login",
+            json={"username": expert["username"], "password": expert["password"]},
+            headers=setup_origin,
+        )
+        self.assertEqual(expert_login.status_code, 200)
+        self.assertEqual(expert_login.json()["user"]["role"], "tier2")
+        self.assertEqual(self.client.get("/api/analytics").status_code, 200)
+        self.assertEqual(self.client.get("/api/logs").status_code, 200)
+        self.assertEqual(self.client.get("/api/rules").status_code, 200)
+        expert_headers = dict(setup_origin, **{"X-CSRF-Token": expert_login.json()["csrf_token"]})
+        resolved = self.client.post(
+            case_url,
+            json={"status": "resolved", "note": "Reviewed the evidence and resolved."},
+            headers=expert_headers,
+        )
+        self.assertEqual(resolved.status_code, 200)
+        case = self.client.get("/api/cases").json()["items"][0]
+        self.assertEqual(case["status"], "resolved")
+        self.assertEqual(case["updated_role"], "tier2")
+
     def test_enforcer_allowlist_and_approve_revoke(self):
         enforcer = SafeIPSEnforcer(self.dash_cfg, self.orch.store, self.sur_engine)
 
@@ -486,13 +731,39 @@ class TestSOCDashboard(unittest.TestCase):
         r_home = self.client.get("/")
         self.assertEqual(r_home.status_code, 200)
         self.assertIn("Defense Guard", r_home.text)
-        self.assertIn('id="tab-logs"', r_home.text)
+        self.assertIn('id="screen-telemetry"', r_home.text)
+        three_module = (
+            Path(__file__).parent.parent / "soc_dashboard" / "static" / "vendor" / "three.module.js"
+        )
+        self.assertTrue(three_module.is_file())
 
         # 2. 6-Layer Health
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
         health = r_health.json()
         layers = health["layers"]
+        with patch.object(
+            self.orch.store,
+            "summary_kpis",
+            side_effect=AssertionError("Fast health checks must not run a duplicate KPI aggregation."),
+        ):
+            fast_health = self.client.get("/api/health?include_kpis=false")
+        self.assertEqual(fast_health.status_code, 200)
+        self.assertIsNone(fast_health.json()["layers"]["layer6_siem_dashboard"]["kpis"])
+        with (
+            patch.object(self.orch.store, "count_authenticated_sessions", side_effect=AssertionError("Fast health must skip session counts.")),
+            patch.object(self.orch.store, "database_integrity", side_effect=AssertionError("Fast health must skip database probes.")),
+            patch.object(self.orch, "_backup_check", side_effect=AssertionError("Fast health must skip backup checks.")),
+            patch.object(self.orch, "_restore_test_check", side_effect=AssertionError("Fast health must skip restore checks.")),
+            patch.object(self.orch, "_model_validation_check", side_effect=AssertionError("Fast health must skip model checks.")),
+            patch.object(self.orch.store, "save_system_log", return_value=1),
+        ):
+            fast_status = self.client.get(
+                "/api/health?include_kpis=false&include_readiness=false",
+            )
+        self.assertEqual(fast_status.status_code, 200)
+        self.assertIsNone(fast_status.json()["production_readiness"])
+        self.assertIsNone(fast_status.json()["security"]["active_authenticated_sessions"])
         self.assertEqual(health["production_readiness"]["status"], "NOT_PRODUCTION_READY")
         self.assertEqual(health["security"]["authentication"], "not_configured")
         self.assertTrue(health["security"]["local_mutations_enabled"])
@@ -582,6 +853,16 @@ class TestSOCDashboard(unittest.TestCase):
         items = r_alerts.json()["items"]
         self.assertEqual(len(items), 2)
 
+        first_alert_page = self.client.get("/api/alerts", params={"limit": 1, "offset": 0}).json()
+        second_alert_page = self.client.get("/api/alerts", params={"limit": 1, "offset": 1}).json()
+        self.assertEqual(first_alert_page["total"], 2)
+        self.assertEqual(first_alert_page["count"], 1)
+        self.assertEqual(second_alert_page["count"], 1)
+        self.assertNotEqual(
+            first_alert_page["items"][0]["decision_id"],
+            second_alert_page["items"][0]["decision_id"],
+        )
+
         r_threats = self.client.get("/api/alerts?threats_only=true")
         threat_items = r_threats.json()["items"]
         self.assertTrue(threat_items)
@@ -643,6 +924,10 @@ class TestSOCDashboard(unittest.TestCase):
         self.assertIn("posture_score", ana)
         self.assertIn("recent_incidents", ana)
         self.assertGreater(len(ana["timeline"]), 0)
+        self.assertEqual(
+            sum(bucket["alerts"] + bucket["benign"] for bucket in ana["timeline"]),
+            2,
+        )
         self.assertGreater(len(ana["protocol_breakdown"]), 0)
         self.assertGreater(len(ana["network_edges"]), 0)
         self.assertTrue(0 <= ana["posture_score"] <= 100)
@@ -699,6 +984,80 @@ class TestSOCDashboard(unittest.TestCase):
         self.assertEqual(len(new_lines), 1)
         self.assertEqual(self.orch.read_new_eve_lines(), [])
 
+    def test_live_tailer_drains_resumed_stage_queues_without_new_eve_lines(self):
+        with (
+            patch.object(self.orch, "read_new_eve_lines", return_value=[]),
+            patch.object(
+                self.orch,
+                "_process_eve_lines_locked",
+                return_value={"decisions": [], "xai_bundles": []},
+            ) as process_lines,
+        ):
+            result = self.orch.process_new_eve_lines()
+
+        self.assertEqual(result, {"decisions": [], "xai_bundles": []})
+        process_lines.assert_called_once_with([])
+
+    def test_pipeline_layer_controls_pause_and_resume_only_requested_layer(self):
+        processing_layers = (
+            "layer2_ingestion",
+            "layer3_ml_inference",
+            "layer4_decision_fusion",
+            "layer5_async_xai",
+        )
+        with (
+            patch.object(self.orch.suricata, "is_running", return_value=True),
+            patch.object(self.orch, "stop_live_suricata") as stop_sensor,
+            patch.object(self.orch, "start_live_suricata") as start_sensor,
+        ):
+            for layer_id in processing_layers:
+                stopped = self.orch.control_pipeline_layer(layer_id, False)
+                self.assertFalse(stopped["enabled"])
+                self.assertEqual(stopped["affected_layers"], [layer_id])
+                for other_layer in processing_layers:
+                    self.assertEqual(
+                        self.orch.is_layer_enabled(other_layer),
+                        other_layer != layer_id,
+                    )
+
+                started = self.orch.control_pipeline_layer(layer_id, True, "Wi-Fi")
+                self.assertTrue(started["enabled"])
+                self.assertEqual(started["affected_layers"], [layer_id])
+                self.assertTrue(all(self.orch.is_layer_enabled(name) for name in processing_layers))
+
+            stop_sensor.assert_not_called()
+            start_sensor.assert_not_called()
+
+    def test_pipeline_control_api_rejects_dashboard_self_stop(self):
+        response = self.client.post(
+            "/api/pipeline/layers/layer6_siem_dashboard/stop",
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_pipeline_control_api_starts_requested_layer_for_manager(self):
+        expected = {
+            "layer_id": "layer3_ml_inference",
+            "enabled": True,
+            "affected_layers": ["layer3_ml_inference"],
+            "message": "Started.",
+        }
+        with patch.object(
+            self.orch,
+            "control_pipeline_layer",
+            return_value=expected,
+        ) as control_layer:
+            response = self.client.post(
+                "/api/pipeline/layers/layer3_ml_inference/start",
+                json={"interface": "Wi-Fi"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+        control_layer.assert_called_once_with(
+            "layer3_ml_inference",
+            True,
+            "Wi-Fi",
+        )
+
     def test_dashboard_readiness_tracks_lifespan(self):
         self.assertFalse(self.app.state.dashboard_ready)
         with self.client:
@@ -753,6 +1112,70 @@ class TestSOCDashboard(unittest.TestCase):
                 self.assertIsNone(store.get_decision_detail("expired-decision"))
             finally:
                 store.close()
+
+
+class TestGeminiXai(unittest.TestCase):
+    def test_minimized_payload_and_non_stored_google_request(self):
+        decision = {
+            "final_verdict": "KNOWN_ATTACK",
+            "severity": "high",
+            "canonical_attack_class": "web-attack",
+            "risk_score": 81,
+            "src_ip": "198.51.100.27",
+            "dst_ip": "10.0.0.8",
+            "raw_flow": {"secret": "must not leave the server"},
+            "evidence": {
+                "ml": {"predicted_class": "web-attack", "attack_probability": 0.91},
+                "suricata": {"sid": 42, "signature": "Example alert"},
+            },
+        }
+        payload = build_explanation_input(
+            "tier1",
+            decision,
+            {
+                "top_3_shap_drivers": [
+                    {"category": "HTTP", "shap_impact": 0.3, "direction": "increases", "plain_english": "Request fields looked unusual."}
+                ],
+                "triage_summary": ["Check web-server logs."],
+            },
+        )
+        serialized = json.dumps(payload)
+        self.assertIn("Request fields looked unusual.", serialized)
+        self.assertNotIn(decision["src_ip"], serialized)
+        self.assertNotIn(decision["dst_ip"], serialized)
+        self.assertNotIn("must not leave the server", serialized)
+
+        calls = {}
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"output_text": "Advisory explanation"}
+
+        class FakeAsyncClient:
+            def __init__(self, timeout):
+                calls["timeout"] = timeout
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                _ = (exc_type, exc, traceback)
+                return False
+
+            async def post(self, url, headers, json):
+                calls.update({"url": url, "headers": headers, "body": json})
+                return FakeResponse()
+
+        with patch("soc_dashboard.gemini_xai.httpx.AsyncClient", FakeAsyncClient):
+            output = asyncio.run(explain_with_gemini("test-key", "gemini-flash-latest", payload))
+
+        self.assertEqual(output, "Advisory explanation")
+        self.assertEqual(calls["headers"]["x-goog-api-key"], "test-key")
+        self.assertIs(calls["body"]["store"], False)
+        self.assertEqual(calls["body"]["model"], "gemini-flash-latest")
 
 
 if __name__ == "__main__":

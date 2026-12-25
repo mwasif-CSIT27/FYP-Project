@@ -53,9 +53,21 @@ class EveIngestor:
         self._ignored_events = 0
         self._errors = 0
         self._last_error: Optional[str] = None
+        self._total_latency_ms = 0.0
+        self._max_latency_ms = 0.0
 
     def ingest_line(self, raw_line: str) -> Optional[str]:
         """Parse and route one `eve.json` line. Returns `'flow'`, `'alert'`, `'drop'`, or `None`."""
+        started = time.perf_counter()
+        try:
+            return self._ingest_line(raw_line)
+        finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            with self._lock:
+                self._total_latency_ms += elapsed_ms
+                self._max_latency_ms = max(self._max_latency_ms, elapsed_ms)
+
+    def _ingest_line(self, raw_line: str) -> Optional[str]:
         with self._lock:
             self._lines_read += 1
 
@@ -147,6 +159,11 @@ class EveIngestor:
 
     def metrics(self) -> Dict[str, Any]:
         with self._lock:
+            avg_latency_ms = (
+                round(self._total_latency_ms / self._lines_read, 3)
+                if self._lines_read > 0
+                else 0.0
+            )
             return {
                 "lines_read": self._lines_read,
                 "flows_published": self._flows_published,
@@ -154,6 +171,8 @@ class EveIngestor:
                 "ignored_events": self._ignored_events,
                 "errors": self._errors,
                 "last_error": self._last_error,
+                "avg_latency_ms": avg_latency_ms,
+                "max_latency_ms": round(self._max_latency_ms, 3),
                 "backend": self.broker.backend_name,
                 "broker_health": self.broker.health(),
                 "alert_cache": self.alert_cache.stats(),

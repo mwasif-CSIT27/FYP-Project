@@ -144,13 +144,12 @@ class MLInferenceWorker:
                 if self.config.publish_benign or verdict != "BENIGN":
                     self.broker.publish(self.config.output_stream, envelope)
                 envelopes.append(envelope)
+                ack_ids.append(msg.message_id)
             except Exception as exc:
                 with self._lock:
                     self._errors += 1
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Layer 3 failed on message %s: %s", msg.message_id, exc)
-            finally:
-                ack_ids.append(msg.message_id)
 
         if ack_ids:
             self.broker.ack(self.config.input_stream, self.config.consumer_group, ack_ids)

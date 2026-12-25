@@ -1,659 +1,374 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#060b14" />
-  <title>Defense Guard | Enterprise SIEM &amp; Role-Aware XAI</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Defense Guard — SOC Manager Console</title>
+<link rel="stylesheet" href="/static/styles.css?v=18">
+<style>
+:root{--bg:#08101d;--side:#0a1424;--card:#0f1a29;--card2:#132133;--line:#21324a;--text:#e8eef6;--muted:#8fa0b8;
+--accent:#35c9bf;--benign:#199e95;--low:#3987e5;--medium:#d9a514;--high:#ec8a3a;--critical:#e5484d;--good:#3fcf8e}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;min-height:100vh}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.app.collapsed{grid-template-columns:68px minmax(0,1fr)}
+aside{background:var(--side);border-right:1px solid var(--line);position:sticky;top:0;height:100vh;display:flex;flex-direction:column;z-index:20}
+.brand{display:flex;gap:10px;align-items:center;padding:16px 18px;border-bottom:1px solid var(--line);font-weight:700;white-space:nowrap;overflow:hidden}
+.brand svg{flex:none;color:var(--accent)}
+.brand small{display:block;color:var(--muted);font-weight:500;font-size:11px}
+nav{padding:10px;overflow-y:auto;flex:1}
+nav h4{font-size:10px;letter-spacing:.14em;color:var(--muted);padding:14px 10px 6px;text-transform:uppercase;white-space:nowrap}
+nav button{display:flex;align-items:center;gap:12px;width:100%;border:0;background:none;padding:9px 12px;border-radius:8px;color:var(--muted);white-space:nowrap;overflow:hidden}
+nav button svg{flex:none}
+nav button:hover{background:var(--card);color:var(--text)}
+nav button[aria-current=page]{background:#12313a;color:var(--accent);font-weight:600}
+.badge{margin-left:auto;background:var(--critical);color:#fff;border-radius:99px;font-size:11px;padding:0 7px}
+.badge:empty{display:none}
+.collapsed nav h4,.collapsed nav span,.collapsed .brand div{display:none}
+header{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 22px;background:#08101df2;border-bottom:1px solid var(--line)}
+header h1{font-size:18px;margin-right:auto}
+.ctl{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 12px}
+button.ctl:hover{border-color:var(--accent)}
+.primary{background:var(--accent);border-color:var(--accent);color:#04201e;font-weight:600}
+.pill{display:inline-flex;gap:7px;align-items:center;border:1px solid var(--line);border-radius:99px;padding:4px 11px;font-size:12px;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.ok{background:var(--good)}.warn{background:var(--medium)}.bad{background:var(--critical)}
+#banner{margin:14px 22px 0;padding:9px 14px;border:1px solid var(--medium);border-radius:8px;background:#d9a51414;font-size:13px}
+main{padding:18px 22px 40px}
+.view{display:none}.view.active{display:block}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(12,minmax(0,1fr));margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;grid-column:span 12;min-width:0}
+.s3{grid-column:span 3}.s4{grid-column:span 4}.s6{grid-column:span 6}.s8{grid-column:span 8}
+.card h2{font-size:15px}main{min-width:0;overflow-wrap:break-word}#hello{overflow-wrap:anywhere}
+.sub{color:var(--muted);font-size:12px}
+.head{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:flex-start;margin-bottom:12px}
+.kpi .label{color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+.kpi .val{font-size:30px;font-weight:700;margin:4px 0}
+.spark{width:100%;height:30px;display:block}
+.three{position:relative;height:320px;overflow:hidden;border-radius:8px}
+.three canvas{display:block;touch-action:pan-y}
+.three.tall{height:520px}
+.lbl{position:absolute;transform:translate(-50%,-50%);font-size:11px;color:var(--muted);pointer-events:none;white-space:nowrap}
+.lbl.node{color:var(--text);background:#08101dcc;padding:1px 7px;border-radius:5px}
+.tip{position:fixed;z-index:60;background:#04090f;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:12px;pointer-events:none;display:none;white-space:pre-line}
+.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--muted);margin-top:10px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th button{background:none;border:0;text-transform:inherit;letter-spacing:inherit}
+td{padding:9px 10px;border-bottom:1px solid #1a2940;white-space:nowrap;font-variant-numeric:tabular-nums}
+tr[data-id]{cursor:pointer}tr[data-id]:hover{background:var(--card2)}
+.empty{text-align:center;color:var(--muted);padding:28px}
+.sev{display:inline-flex;gap:6px;align-items:center;text-transform:capitalize}
+.sev i{font-style:normal}
+.bar{display:grid;grid-template-columns:130px 1fr 56px;gap:10px;align-items:center;margin:9px 0;font-size:13px}
+.bar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar div{height:10px;background:#16263c;border-radius:4px}
+.bar b{display:block;height:100%;border-radius:0 4px 4px 0;background:var(--benign)}
+.bar span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.row{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #1a2940}
+.row span{min-width:0;overflow-wrap:anywhere}.row span:first-child{display:flex;gap:10px;align-items:center}
+form.inline{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+#drawer{position:fixed;top:0;right:0;bottom:0;width:min(440px,100%);background:var(--side);border-left:1px solid var(--line);padding:20px;overflow-y:auto;z-index:40;transform:translateX(105%);visibility:hidden;transition:.2s}
+#drawer.open{transform:none;visibility:visible}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:14px 0}
+.tabs button{background:none;border:0;border-bottom:2px solid transparent;padding:6px 12px;color:var(--muted)}
+.tabs button[aria-selected=true]{color:var(--accent);border-color:var(--accent)}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--card2);border:1px solid var(--accent);border-radius:8px;padding:9px 16px;display:none;z-index:70}
+footer{color:var(--muted);font-size:11px;letter-spacing:.1em;padding:14px 22px;border-top:1px solid var(--line)}
+@media(max-width:1100px){.s3{grid-column:span 6}.s4,.s6,.s8{grid-column:span 12}}
+@media(max-width:760px){.app,.app.collapsed{grid-template-columns:minmax(0,1fr)}
+aside{position:fixed;left:0;width:232px;transform:translateX(-100%);transition:.2s}
+.app.menu aside{transform:none}
+.app.collapsed nav span{display:inline}.app.collapsed nav h4,.app.collapsed .brand div{display:block}
+header,main{padding-left:14px;padding-right:14px}.s3{grid-column:span 12}.three,.three.tall{height:320px}}
+.card{box-shadow:0 1px 2px #0006,0 8px 24px -16px #000}
+header{backdrop-filter:blur(8px)}
+.kpi{position:relative;overflow:hidden;min-height:138px}
+.kpi::before{content:"";position:absolute;inset:0 auto 0 0;width:3px;background:var(--tone,var(--line))}
+.delta{font-size:12px;color:var(--muted);margin-left:10px;font-weight:500}
+#banner{padding:6px 14px;font-size:12px}
+.pager{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;color:var(--muted);font-size:12px}
+.pager button:disabled{opacity:.4;cursor:default}
+#scrim{display:none}
+.loading .kpi .val{opacity:.3}
+@media(max-width:760px){.app.menu+#drawer+#scrim{display:block;position:fixed;inset:0;background:#0009;z-index:15}}
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:14px}
+.strip .kpi{min-height:0;grid-column:auto}.strip .val{font-size:24px;overflow-wrap:anywhere}
+.cols{display:flex;align-items:flex-end;gap:8px;height:190px;padding-top:16px}
+.col{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;font-size:11px;color:var(--muted)}
+.col i{display:block;width:100%;max-width:34px;border-radius:4px 4px 0 0;transform-origin:bottom;animation:grow .8s ease both}
+.col span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:4px}
+.col b{color:var(--text);font-weight:600}
+.activity-chart{display:grid;grid-template-columns:repeat(12,minmax(28px,1fr));gap:7px;align-items:stretch;height:230px;margin-top:12px;overflow-x:auto}
+.activity-bin{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;min-width:28px;height:100%;color:var(--muted);font-size:10px}
+.activity-bars{display:flex;justify-content:center;align-items:flex-end;gap:3px;width:100%;height:190px;border-bottom:1px solid var(--line)}
+.activity-bar{display:block;width:min(34%,14px);min-height:0;border-radius:4px 4px 0 0;transition:height .25s ease}
+.activity-bar.benign{background:var(--benign)}.activity-bar.threat{background:var(--critical)}
+.activity-time{margin-top:5px;white-space:nowrap}
+.donut{display:flex;flex-wrap:wrap;align-items:center;gap:22px;margin-top:12px}
+.donut svg{width:150px;height:150px;flex:none}.donut circle{animation:draw .9s ease both}
+.donut ul{list-style:none;min-width:150px;flex:1}.donut li{display:flex;justify-content:space-between;gap:12px;padding:3px 0;text-transform:capitalize}
+.donut li i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:8px}
+.bar b{transform-origin:left;animation:growx .8s ease both}
+@keyframes grow{from{transform:scaleY(0)}}@keyframes growx{from{transform:scaleX(0)}}@keyframes draw{from{stroke-dasharray:0 999}}
+@keyframes flow{to{stroke-dashoffset:-32}}@keyframes flash{from{background:#35c9bf55}}
+.sankey{width:100%;min-width:620px;display:block;font-size:12px}.sankey path{fill:none;stroke-opacity:.45;stroke-dasharray:12 4;animation:flow 1.2s linear infinite}
+.sankey path:hover{stroke-opacity:1}.sankey text{fill:var(--text)}
+tr.new td{animation:flash 2s ease-out}
+.mitre{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:12px}
+.tac{border:1px solid var(--line);border-radius:8px;padding:10px;min-height:92px;font-size:12px}
+.tac strong{display:block;font-size:12px}.tac b{font-size:22px;display:block}.tac small{display:block;color:var(--muted)}
+.quiet .col i,.quiet .bar b,.quiet .donut circle{animation:none}
+.still *{animation:none!important}
+@media print{aside,header,footer,#drawer,form,button{display:none!important}.app{display:block}body{background:#fff;color:#000}.card{background:#fff;border-color:#bbb;break-inside:avoid}}
+</style>
+
 </head>
 <body>
-  <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
-  <div class="app-shell">
-    <aside class="sidebar" id="sidebar">
-      <a class="sidebar-brand" href="/" aria-label="Defense Guard home">
-        <span class="brand-badge">DG</span>
-        <span class="sidebar-brand-copy">
-          <strong>Defense Guard</strong>
-          <small>Enterprise SIEM · 6-Layer NIDPS</small>
-        </span>
-      </a>
-
-      <nav class="sidebar-nav" aria-label="Main navigation">
-        <div class="nav-group-label">Splunk ES Operations</div>
-        <button class="tab-btn nav-link active" data-tab="overview" data-title="Security Posture" data-subtitle="Splunk ES executive posture, live threat pulse, and priority notable events">
-          <span class="nav-icon">◈</span><span>Security Posture</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="spl" data-title="Search &amp; Reporting (SPL)" data-subtitle="Run live SPL queries, pipe stats/top aggregations, and pivot on interesting fields">
-          <span class="nav-icon">⌕</span><span>Search &amp; Reporting</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="alerts" data-title="Incident Review &amp; XAI" data-subtitle="Notable events triage with role-aware TreeSHAP evidence and IPS enforcement">
-          <span class="nav-icon">⚠</span><span>Incident Review</span>
-          <span class="nav-badge nav-badge-danger" id="navThreatCount">0</span>
-        </button>
-
-        <div class="nav-group-label">Intelligence</div>
-        <button class="tab-btn nav-link" data-tab="threatmap" data-title="Global Threat Map &amp; Topology" data-subtitle="Live external threat origins and internal host-to-host flow graph">
-          <span class="nav-icon">⌖</span><span>Threat Map &amp; Topology</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="analytics" data-title="Threat Analytics" data-subtitle="Verdicts, attack classes, protocol mix, risk distribution, and top targets">
-          <span class="nav-icon">▲</span><span>Threat Analytics</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="mitre" data-title="MITRE ATT&amp;CK Matrix" data-subtitle="Adversary tactic coverage and observed techniques across stored decisions">
-          <span class="nav-icon">❖</span><span>MITRE ATT&amp;CK</span>
-        </button>
-
-        <div class="nav-group-label">Response &amp; Sensor</div>
-        <button class="tab-btn nav-link" data-tab="logs" data-title="Live Network Logs" data-subtitle="Real-time Suricata network flow and alert telemetry">
-          <span class="nav-icon">≡</span><span>Live Network Logs</span>
-          <span class="nav-badge" id="navLogsCount">0</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="rules" data-title="IPS Enforcement" data-subtitle="Dynamic Suricata ml_dynamic.rules lifecycle and allowlist guardrails">
-          <span class="nav-icon">⛊</span><span>IPS Rules</span>
-          <span class="nav-badge" id="navRulesCount">0</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="sensor" data-title="Network Sensor" data-subtitle="Suricata 8.0.5 Npcap live interface telemetry and capture control">
-          <span class="nav-icon">⌁</span><span>Network Sensor</span>
-        </button>
-
-        <div class="nav-group-label">Governance</div>
-        <button class="tab-btn nav-link" data-tab="feedback" data-title="Analyst Feedback &amp; Retraining" data-subtitle="Human-verified labels isolated for offline calibration and retraining">
-          <span class="nav-icon">✎</span><span>Analyst Feedback</span>
-        </button>
-        <button class="tab-btn nav-link" data-tab="health" data-title="6-Layer Pipeline &amp; Readiness" data-subtitle="End-to-end telemetry health and production security gates">
-          <span class="nav-icon">♥</span><span>Pipeline &amp; Health</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-footer">
-        <div class="sensor-mini-status">
-          <span class="status-dot" id="sidebarSensorDot"></span>
-          <span id="sensorSideText">Suricata sensor standby</span>
-        </div>
-        <div class="user-chip" id="userIdentity">
-          <div class="user-chip-row">
-            <div>
-              <span class="user-chip-label">Analyst Session</span>
-              <strong id="userIdentityName">Local SOC Operator</strong>
-            </div>
-            <span class="role-pill" id="userIdentityRole">TIER1</span>
-          </div>
-          <button class="btn btn-ghost btn-xs hidden" id="btnLogout" type="button">Sign out</button>
-        </div>
-        <div class="retention-chip" id="retentionLabel">Logs retained for 30 days</div>
-      </div>
-    </aside>
-
-    <div class="main-column">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button class="btn btn-ghost mobile-menu-btn" id="btnMobileMenu" type="button" aria-label="Open navigation">☰</button>
-          <div class="topbar-title">
-            <h1 id="pageTitle">SOC Command Center</h1>
-            <p id="pageSubtitle" class="panel-subtitle">Executive posture, live threat pulse, and priority incidents</p>
-          </div>
-        </div>
-        <div class="topbar-actions">
-          <select id="globalTimeRange" class="input-ctrl time-picker" aria-label="Global Splunk Time Range">
-            <option value="900">Last 15 minutes</option>
-            <option value="3600">Last 1 hour</option>
-            <option value="21600">Last 6 hours</option>
-            <option value="86400" selected>Last 24 hours</option>
-            <option value="604800">Last 7 days</option>
-            <option value="">All Time</option>
-          </select>
-          <span class="status-pill" id="wsStatus"><span class="live-dot"></span><span id="wsText">Connecting</span></span>
-          <span class="status-pill" id="sensorPill"><span class="live-dot"></span><span id="sensorText">Sensor: Standby</span></span>
-          <span class="active-role-badge role-tier1" id="activeRoleBadge">TIER-1</span>
-          <div class="role-switcher" id="roleSwitcher" role="group" aria-label="Switch SOC Analyst Role">
-            <button class="role-btn active" data-role="tier1" type="button">Tier-1</button>
-            <button class="role-btn" data-role="tier2" type="button">Tier-2</button>
-            <button class="role-btn" data-role="tier3" type="button">Tier-3</button>
-          </div>
-          <button class="btn btn-ghost btn-sm" id="btnPauseLive" type="button">Pause Feed</button>
-        </div>
-      </header>
-
-      <section class="security-notice" role="status">
-        <div>
-          <strong id="securityNoticeTitle">Local SOC Workbench</strong>
-          <span id="securityNoticeText">Role preview switches Tier-1/2/3 XAI perspectives. Production deployments enforce Microsoft Entra OIDC roles server-side.</span>
-        </div>
-        <span class="deployment-tag" id="deploymentLabel">LOCAL WORKBENCH</span>
-      </section>
-
-      <section class="runtime-alert hidden" id="runtimeError" role="alert"></section>
-
-      <section class="role-banner" id="roleBanner">
-        <strong>Tier-1 Triage View</strong> — Prioritized alert queue, top-3 plain-language TreeSHAP evidence drivers, and escalation guidance.
-      </section>
-
-      <div class="kpi-strip" id="kpiStrip">
-        <div class="kpi-card">
-          <span class="kpi-label">Flows Analyzed (24h)</span>
-          <strong class="kpi-value" id="kpiTotal">—</strong>
-          <span class="kpi-sub">6-layer unified decisions</span>
-        </div>
-        <div class="kpi-card kpi-warn">
-          <span class="kpi-label">Threat Detections</span>
-          <strong class="kpi-value" id="kpiAlerts">—</strong>
-          <span class="kpi-sub">non-benign alerts</span>
-        </div>
-        <div class="kpi-card kpi-crit">
-          <span class="kpi-label">Critical / High</span>
-          <strong class="kpi-value" id="kpiCritical">—</strong>
-          <span class="kpi-sub">immediate triage queue</span>
-        </div>
-        <div class="kpi-card kpi-purple">
-          <span class="kpi-label">Anomaly Candidates</span>
-          <strong class="kpi-value" id="kpiAnomalies">—</strong>
-          <span class="kpi-sub">behavioral / zero-day</span>
-        </div>
-        <div class="kpi-card kpi-ok">
-          <span class="kpi-label">Active IPS Rules</span>
-          <strong class="kpi-value" id="kpiRules">—</strong>
-          <span class="kpi-sub">enforced ml_dynamic</span>
-        </div>
-        <div class="kpi-card kpi-cyan">
-          <span class="kpi-label">Avg Fusion Latency</span>
-          <strong class="kpi-value" id="kpiLatency">—</strong>
-          <span class="kpi-sub">Suricata + ML decision</span>
-        </div>
-      </div>
-
-      <main class="content-area">
-        <!-- 1. COMMAND CENTER -->
-        <section class="tab-section" id="tab-overview">
-          <div class="overview-grid">
-            <div class="panel chart-panel span-8">
-              <div class="panel-header">
-                <div>
-                  <h2>Live Detection Pulse</h2>
-                  <p class="panel-subtitle">Chronological benign vs threat decisions across recent network traffic</p>
-                </div>
-                <button class="btn btn-ghost btn-xs" data-open-tab="alerts" type="button">Inspect Stream →</button>
-              </div>
-              <div class="chart-box chart-box-lg"><canvas id="chartTimeline"></canvas></div>
-            </div>
-
-            <div class="panel chart-panel span-4">
-              <div class="panel-header">
-                <div>
-                  <h2>SOC Posture Index</h2>
-                  <p class="panel-subtitle">Live risk-weighted resilience score</p>
-                </div>
-              </div>
-              <div class="posture-wrap">
-                <canvas id="chartPosture"></canvas>
-                <div class="posture-meta" id="postureSummary">Evaluating posture...</div>
-              </div>
-            </div>
-
-            <div class="panel chart-panel span-7">
-              <div class="panel-header">
-                <div>
-                  <h2>Global Threat Origins</h2>
-                  <p class="panel-subtitle">External threat sources targeting protected SOC perimeter</p>
-                </div>
-                <button class="btn btn-ghost btn-xs" data-open-tab="threatmap" type="button">Full Map &amp; Topology →</button>
-              </div>
-              <div class="threat-map-box" id="miniThreatMap"></div>
-            </div>
-
-            <div class="panel chart-panel span-5">
-              <div class="panel-header">
-                <div>
-                  <h2>Severity Distribution</h2>
-                  <p class="panel-subtitle">Breakdown across Critical, High, Medium, and Info</p>
-                </div>
-              </div>
-              <div class="donut-layout">
-                <canvas id="chartSeverity"></canvas>
-                <div class="donut-legend" id="severityLegend"></div>
-              </div>
-            </div>
-
-            <div class="panel span-8">
-              <div class="panel-header">
-                <div>
-                  <h2>Priority Recent Incidents</h2>
-                  <p class="panel-subtitle">Click any incident to open its Role-Aware XAI Evidence Inspector</p>
-                </div>
-                <button class="btn btn-ghost btn-xs" data-open-tab="alerts" type="button">Open Queue →</button>
-              </div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>Severity</th>
-                      <th>Verdict &amp; Class</th>
-                      <th>Source → Destination</th>
-                      <th>Risk</th>
-                    </tr>
-                  </thead>
-                  <tbody id="recentIncidentsBody"></tbody>
-                </table>
-              </div>
-            </div>
-
-            <div class="panel span-4" id="roleWorkflowCard">
-              <div class="panel-header">
-                <div>
-                  <h2>Role Playbook</h2>
-                  <p class="panel-subtitle">Tailored guidance for active analyst tier</p>
-                </div>
-              </div>
-              <div id="roleWorkflowBody" class="workflow-list"></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 1B. SPLUNK SEARCH & REPORTING (SPL) -->
-        <section class="tab-section hidden" id="tab-spl">
-          <div class="panel spl-bar-panel">
-            <form class="spl-search-form" id="splForm">
-              <div class="spl-input-wrap">
-                <span class="spl-prompt">SPL &gt;</span>
-                <input type="text" id="splInput" class="spl-input mono" value="index=nidps verdict!=BENIGN" placeholder="index=nidps verdict!=BENIGN | stats count max(risk_score) by src_ip" aria-label="SPL Query" />
-              </div>
-              <button class="btn btn-spl-run" id="btnRunSpl" type="submit">Search</button>
-            </form>
-            <div class="spl-saved-bar">
-              <span class="muted" style="font-size:11.5px;">Saved Searches:</span>
-              <button class="btn btn-ghost btn-xs spl-preset" data-spl="index=nidps verdict!=BENIGN" type="button">All Notable Threats</button>
-              <button class="btn btn-ghost btn-xs spl-preset" data-spl="index=nidps verdict!=BENIGN | stats count max(risk_score) by src_ip" type="button">Top Attacking IPs</button>
-              <button class="btn btn-ghost btn-xs spl-preset" data-spl="index=nidps verdict!=BENIGN | top canonical_attack_class" type="button">Attack Classes</button>
-              <button class="btn btn-ghost btn-xs spl-preset" data-spl="index=nidps verdict!=BENIGN | top dst_port" type="button">Targeted Ports</button>
-              <button class="btn btn-ghost btn-xs spl-preset" data-spl="index=nidps severity=CRITICAL" type="button">Critical Only</button>
-              <button class="btn btn-ghost btn-xs spl-preset" data-spl="index=nidps verdict=ZERO_DAY_SUSPECT" type="button">Behavioral Anomalies</button>
-            </div>
-            <div class="spl-meta-bar">
-              <span class="mono" id="splExecMeta">Ready — enter an SPL query and click Search</span>
-              <div class="spl-mode-tabs">
-                <button class="btn btn-chip btn-xs active" id="splTabEvents" type="button">Events (<span id="splEventsCount">0</span>)</button>
-                <button class="btn btn-chip btn-xs" id="splTabStats" type="button">Statistics (<span id="splStatsCount">0</span>)</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="panel" style="margin-bottom:14px;">
-            <div class="chart-box" style="height:125px;"><canvas id="chartSplTimeline"></canvas></div>
-          </div>
-
-          <div class="spl-workspace">
-            <aside class="panel spl-fields-sidebar">
-              <div class="panel-header" style="margin-bottom:8px;">
-                <div>
-                  <h2>Interesting Fields</h2>
-                  <p class="panel-subtitle">Click a value to filter SPL</p>
-                </div>
-              </div>
-              <div id="splFieldsList" class="spl-fields-list"></div>
-            </aside>
-
-            <section class="panel spl-results-panel">
-              <div id="splEventsWrap" class="table-wrap table-tall">
-                <table class="data-table">
-                  <thead>
-                    <tr><th>Time</th><th>Severity</th><th>Notable Event</th><th>Flow</th><th>Risk</th><th>Action</th></tr>
-                  </thead>
-                  <tbody id="splEventsBody"></tbody>
-                </table>
-              </div>
-              <div id="splStatsWrap" class="table-wrap table-tall hidden">
-                <table class="data-table">
-                  <thead id="splStatsHead"></thead>
-                  <tbody id="splStatsBody"></tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-        </section>
-
-        <!-- 2. LIVE ALERT STREAM & XAI -->
-        <section class="tab-section hidden" id="tab-alerts">
-          <div class="panel toolbar-panel">
-            <div class="toolbar-controls">
-              <input type="search" id="searchInput" class="input-ctrl" placeholder="Search IP, attack class, or verdict..." aria-label="Search alerts" />
-              <select id="severityFilter" class="input-ctrl" aria-label="Filter by severity">
-                <option value="">All Severities</option>
-                <option value="CRITICAL">CRITICAL</option>
-                <option value="HIGH">HIGH</option>
-                <option value="MEDIUM">MEDIUM</option>
-                <option value="INFO">INFO</option>
-              </select>
-              <select id="verdictFilter" class="input-ctrl" aria-label="Filter by verdict">
-                <option value="">All Verdicts</option>
-                <option value="DUAL_CONFIRMED_ATTACK">DUAL_CONFIRMED_ATTACK</option>
-                <option value="CONFIRMED_BLOCKED_ATTACK">CONFIRMED_BLOCKED_ATTACK</option>
-                <option value="ML_EVASION_ATTACK">ML_EVASION_ATTACK</option>
-                <option value="ZERO_DAY_SUSPECT">ZERO_DAY_SUSPECT</option>
-                <option value="SIGNATURE_WITH_ANOMALY">SIGNATURE_WITH_ANOMALY</option>
-                <option value="PAYLOAD_SIGNATURE_ALERT">PAYLOAD_SIGNATURE_ALERT</option>
-                <option value="BENIGN">BENIGN</option>
-              </select>
-              <select id="protoFilter" class="input-ctrl" aria-label="Filter by protocol">
-                <option value="">All Protocols</option>
-                <option value="TCP">TCP</option>
-                <option value="UDP">UDP</option>
-                <option value="ICMP">ICMP</option>
-              </select>
-              <button class="btn btn-chip active" id="btnThreatsOnly" type="button" aria-pressed="true">Threats only</button>
-              <a class="btn btn-ghost btn-sm" id="alertsExportLink" href="/api/alerts/export.csv?threats_only=true">Export CSV</a>
-            </div>
-          </div>
-
-          <div class="split-workspace">
-            <section class="panel split-master">
-              <div class="panel-header">
-                <div>
-                  <h2>Unified Alert Stream</h2>
-                  <p class="panel-subtitle">Click a row to inspect TreeSHAP attributions and response options</p>
-                </div>
-              </div>
-              <div class="table-wrap table-tall">
-                <table class="data-table" id="alertsTable">
-                  <thead>
-                    <tr>
-                      <th>Time</th>
-                      <th>Severity</th>
-                      <th>Verdict &amp; Class</th>
-                      <th>Flow (Src → Dst)</th>
-                      <th>Risk</th>
-                      <th>Hits</th>
-                      <th>XAI</th>
-                    </tr>
-                  </thead>
-                  <tbody id="alertsBody"></tbody>
-                </table>
-              </div>
-            </section>
-
-            <section class="panel split-detail sticky-inspector" id="evidencePanel">
-              <div class="panel-header">
-                <div>
-                  <h2>Role-Aware XAI Inspector</h2>
-                  <p class="panel-subtitle">Dynamic view synced to active analyst role</p>
-                </div>
-              </div>
-              <div id="inspectorContent" class="inspector-body">
-                <div class="empty-inspector">Select any alert from the stream to inspect Suricata vs ML evidence, TreeSHAP drivers, MITRE mapping, and IPS enforcement templates.</div>
-              </div>
-            </section>
-          </div>
-        </section>
-
-        <!-- 3. THREAT MAP & NETWORK TOPOLOGY -->
-        <section class="tab-section hidden" id="tab-threatmap">
-          <div class="overview-grid">
-            <section class="panel span-12">
-              <div class="panel-header">
-                <div>
-                  <h2>Global Cyber Threat Map</h2>
-                  <p class="panel-subtitle">Deterministic RIR geo-classification of live attacking sources targeting Protected HOME_NET</p>
-                </div>
-                <div class="map-stats-bar" id="mapStatsBar"></div>
-              </div>
-              <div class="threat-map-box threat-map-full" id="fullThreatMap"></div>
-            </section>
-
-            <section class="panel span-7">
-              <div class="panel-header">
-                <div>
-                  <h2>Live Network Topology Graph</h2>
-                  <p class="panel-subtitle">Host-to-host communication edges colored by peak severity</p>
-                </div>
-                <span class="mono muted" id="topologyStats">0 edges</span>
-              </div>
-              <div class="topology-box"><canvas id="topologyCanvas"></canvas></div>
-            </section>
-
-            <section class="panel span-5">
-              <div class="panel-header">
-                <div>
-                  <h2>Observed Threat Origins</h2>
-                  <p class="panel-subtitle">Click an IP to filter the Alert Queue</p>
-                </div>
-              </div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Source IP</th>
-                      <th>Region</th>
-                      <th>Hits</th>
-                      <th>Risk</th>
-                      <th>Severity</th>
-                    </tr>
-                  </thead>
-                  <tbody id="threatOriginsBody"></tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-        </section>
-
-        <!-- 4. THREAT ANALYTICS -->
-        <section class="tab-section hidden" id="tab-analytics">
-          <div class="overview-grid">
-            <div class="panel chart-panel span-6">
-              <div class="panel-header"><div><h2>Fusion Verdict Breakdown</h2><p class="panel-subtitle">Decision distribution across Layer 4 fusion matrix</p></div></div>
-              <div id="verdictBars" class="hbar-list"></div>
-            </div>
-            <div class="panel chart-panel span-6">
-              <div class="panel-header"><div><h2>Attack Class Distribution</h2><p class="panel-subtitle">Canonical ML + Suricata attack categories</p></div></div>
-              <div id="classBars" class="hbar-list"></div>
-            </div>
-            <div class="panel chart-panel span-6">
-              <div class="panel-header"><div><h2>Protocol Telemetry Mix</h2><p class="panel-subtitle">Total flows vs threat detections by protocol</p></div></div>
-              <div class="chart-box"><canvas id="chartProtocol"></canvas></div>
-              <div class="donut-legend" id="protocolLegend"></div>
-            </div>
-            <div class="panel chart-panel span-6">
-              <div class="panel-header"><div><h2>Risk Score Histogram</h2><p class="panel-subtitle">Distribution of unified risk scores (0–100)</p></div></div>
-              <div class="chart-box"><canvas id="chartRiskHist"></canvas></div>
-            </div>
-            <div class="panel span-6">
-              <div class="panel-header"><div><h2>Top Attacking Source IPs</h2><p class="panel-subtitle">Click any IP to inspect its alerts</p></div></div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead><tr><th>Source IP</th><th>Hits</th><th>Max Risk</th><th>Top Verdict</th></tr></thead>
-                  <tbody id="topIpsBody"></tbody>
-                </table>
-              </div>
-            </div>
-            <div class="panel span-6">
-              <div class="panel-header"><div><h2>Top Targeted Ports &amp; Services</h2><p class="panel-subtitle">Most frequently targeted destination ports</p></div></div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead><tr><th>Port</th><th>Protocol</th><th>Hits</th><th>Peak Severity</th></tr></thead>
-                  <tbody id="topPortsBody"></tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- 5. MITRE ATT&CK MATRIX -->
-        <section class="tab-section hidden" id="tab-mitre">
-          <section class="panel" style="margin-bottom:16px;">
-            <div class="panel-header">
-              <div>
-                <h2>MITRE ATT&amp;CK Enterprise Coverage Matrix</h2>
-                <p class="panel-subtitle">Highlighted tactics and techniques mapped from live detections (investigation aid)</p>
-              </div>
-            </div>
-            <div id="mitreMatrixGrid" class="mitre-matrix-grid"></div>
-          </section>
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2>Observed Techniques Detail</h2>
-                <p class="panel-subtitle">Aggregated technique frequency and peak severity</p>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead><tr><th>Technique ID</th><th>Name</th><th>Tactic</th><th>Detections</th><th>Peak Severity</th></tr></thead>
-                <tbody id="mitreBody"></tbody>
-              </table>
-            </div>
-          </section>
-        </section>
-
-        <!-- 6. LIVE NETWORK LOGS -->
-        <section class="tab-section hidden" id="tab-logs">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2>Live Network Logs</h2>
-                <p class="panel-subtitle">Real-time Suricata network flow &amp; alert events (live traffic only)</p>
-              </div>
-              <div class="header-actions">
-                <span class="chip mono" id="logsRetentionDays">30 days</span>
-                <button class="btn btn-ghost btn-sm" id="btnRefreshLogs" type="button">Refresh</button>
-              </div>
-            </div>
-            <div class="toolbar-controls" style="margin-bottom:12px;">
-              <input type="hidden" id="logsCategory" value="network" />
-              <select id="logsLevel" class="input-ctrl" aria-label="Log level">
-                <option value="">All Levels</option>
-                <option value="CRITICAL">CRITICAL</option>
-                <option value="WARNING">WARNING</option>
-                <option value="ERROR">ERROR</option>
-                <option value="INFO">INFO</option>
-              </select>
-              <input type="search" id="logsSearch" class="input-ctrl" placeholder="Search log messages, IPs, events..." aria-label="Search logs" />
-              <select id="logsPageSize" class="input-ctrl" aria-label="Page size">
-                <option value="25">25 / page</option>
-                <option value="50" selected>50 / page</option>
-                <option value="100">100 / page</option>
-              </select>
-            </div>
-            <div class="logs-pagination">
-              <span class="muted" id="logsPageSummary">0 saved records</span>
-              <div class="header-actions">
-                <span class="muted mono" id="logsPageStatus">Page 1 of 1</span>
-                <button class="btn btn-ghost btn-xs" id="btnLogsPrev" type="button">← Prev</button>
-                <button class="btn btn-ghost btn-xs" id="btnLogsNext" type="button">Next →</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Time</th><th>Proto</th><th>Flow (Src → Dst)</th><th>Event</th><th>AI Label / Suricata Signature</th><th>Metrics</th><th>JSON</th></tr>
-                </thead>
-                <tbody id="logsBody"></tbody>
-              </table>
-            </div>
-          </section>
-          <section class="panel logs-detail hidden" id="logDetailPanel" style="margin-top:16px;">
-            <div class="panel-header">
-              <div><h2 id="logDetailTitle">Log details</h2><p class="panel-subtitle" id="logDetailMeta"></p></div>
-              <button class="btn btn-ghost btn-xs" id="btnCloseLogDetail" type="button">Close</button>
-            </div>
-            <pre id="logDetailBody" class="code-block"></pre>
-          </section>
-        </section>
-
-        <!-- 7. IPS ENFORCEMENT -->
-        <section class="tab-section hidden" id="tab-rules">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2>Dynamic IPS Enforcement Rules</h2>
-                <p class="panel-subtitle">Suricata ml_dynamic.rules (SID 9001000–9001099) with server-side RBAC &amp; allowlist protection</p>
-              </div>
-              <button class="btn btn-ghost btn-sm" id="btnRefreshRules" type="button">Refresh</button>
-            </div>
-            <div class="allowlist-bar" id="allowlistChips"></div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead><tr><th>SID</th><th>Target IP</th><th>Status</th><th>Approved By</th><th>Suricata Rule</th><th>Action</th></tr></thead>
-                <tbody id="rulesBody"></tbody>
-              </table>
-            </div>
-          </section>
-        </section>
-
-        <!-- 8. NETWORK SENSOR -->
-        <section class="tab-section hidden" id="tab-sensor">
-          <section class="panel" style="margin-bottom:16px;">
-            <div class="panel-header">
-              <div>
-                <h2>Suricata Live Network Sensor</h2>
-                <p class="panel-subtitle">Control live Npcap packet capture and inspect sensor status</p>
-              </div>
-              <div class="header-actions">
-                <input type="text" id="sensorInterface" class="input-ctrl" value="auto" style="width:140px;" aria-label="Capture interface" />
-                <button class="btn btn-ok btn-sm admin-action" id="btnStartSensor" type="button">Start Live Capture</button>
-                <button class="btn btn-danger btn-sm admin-action" id="btnStopSensor" type="button">Stop Capture</button>
-              </div>
-            </div>
-            <p class="muted" id="sensorDetailText">Suricata sensor ready.</p>
-          </section>
-          <div class="sensor-grid" id="sensorTelemetryGrid"></div>
-        </section>
-
-        <!-- 9. ANALYST FEEDBACK -->
-        <section class="tab-section hidden" id="tab-feedback">
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2>Analyst Feedback &amp; Retraining Queue</h2>
-                <p class="panel-subtitle">Verified labels kept isolated from model predictions for safe offline retraining</p>
-              </div>
-              <div class="header-actions">
-                <button class="btn btn-ghost btn-sm" id="btnRefreshFeedback" type="button">Refresh</button>
-                <a class="btn btn-primary btn-sm" href="/api/feedback/export">Export Verified JSON</a>
-              </div>
-            </div>
-            <div class="feedback-stats" id="feedbackStats"></div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead><tr><th>ID</th><th>Flow ID</th><th>Verified Label</th><th>Analyst Role</th><th>Notes</th></tr></thead>
-                <tbody id="feedbackBody"></tbody>
-              </table>
-            </div>
-          </section>
-        </section>
-
-        <!-- 10. 6-LAYER PIPELINE & HEALTH -->
-        <section class="tab-section hidden" id="tab-health">
-          <section class="panel" style="margin-bottom:16px;">
-            <div class="panel-header">
-              <div>
-                <h2>6-Layer Real-Time Architecture Telemetry</h2>
-                <p class="panel-subtitle">Suricata → Redis Streams → ML Inference → Decision Fusion → Role-Aware XAI → SIEM</p>
-              </div>
-              <button class="btn btn-ghost btn-sm" id="btnRefreshHealth" type="button">Refresh</button>
-            </div>
-            <div class="pipeline-flow" id="pipelineFlowStrip"></div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead><tr><th>Layer</th><th>Component</th><th>State</th><th>Live Telemetry</th></tr></thead>
-                <tbody id="healthTableBody"></tbody>
-              </table>
-            </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-header">
-              <div>
-                <h2 id="readinessHeader">Production readiness: NOT VERIFIED</h2>
-                <p class="panel-subtitle">Evidence-based security, backup, broker durability, and model release gates</p>
-              </div>
-              <span class="readiness-pill readiness-blocked" id="readinessStatus">NOT VERIFIED</span>
-            </div>
-            <div class="readiness-grid" id="readinessChecks"></div>
-          </section>
-        </section>
-      </main>
+<section class="auth-gate hidden" id="authGate" hidden>
+  <div class="auth-brand"><span class="brand-mark">DG</span><span>DEFENSE GUARD<small>SECURITY OPERATIONS</small></span></div>
+  <div class="auth-card">
+    <span class="pill"><span class="dot ok"></span>Protected SOC access</span>
+    <h1 id="authTitle">SOC Manager sign in</h1>
+    <p class="muted" id="authDescription">Authenticate to access live security operations data.</p>
+    <form class="auth-form" id="setupForm" hidden>
+      <label>Manager username<input name="username" autocomplete="username" minlength="3" maxlength="64" pattern="[A-Za-z0-9._@-]+" required></label>
+      <label>Password<input name="password" type="password" autocomplete="new-password" minlength="12" required></label>
+      <label>Confirm password<input name="password_confirmation" type="password" autocomplete="new-password" minlength="12" required></label>
+      <p class="form-hint">Choose a unique password with at least 12 non-space characters. It is stored as a password hash by the server.</p>
+      <label class="credential-opt-in"><input type="checkbox" name="download_credentials"><span>Offer a plaintext credentials file after setup.<small>Only downloaded after a separate click. Store it in an approved password vault.</small></span></label>
+      <button class="button button-primary full-width">Create Manager account</button>
+      <p class="auth-error" id="setupError" role="alert" hidden></p>
+    </form>
+    <form class="auth-form" id="loginForm" hidden>
+      <label>Manager username<input name="username" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="button button-primary full-width">Sign in</button>
+      <p class="auth-error" id="loginError" role="alert" hidden></p>
+    </form>
+    <div class="auth-form" id="credentialPrompt" hidden>
+      <p class="form-hint">The account is created. The optional file contains the password in plaintext and is held only in this page's memory until you download or continue.</p>
+      <button class="button button-primary full-width" id="downloadCredentials" type="button">Download credentials .txt</button>
+      <button class="button button-secondary full-width" id="continueAfterCredentials" type="button">Continue to dashboard</button>
     </div>
+    <a class="button button-primary full-width" id="entraLogin" href="/auth/login" hidden>Sign in with organization account</a>
+    <p class="auth-error" id="authError" role="alert" hidden></p>
+    <button class="button button-secondary full-width" id="authRetry" type="button" hidden>Retry connection</button>
+    <p class="auth-footnote"><span class="lock-icon">●</span>Dashboard actions are protected by server-side authorization and CSRF checks.</p>
   </div>
+</section>
+<div class="hidden" id="appLayout">
+<div class="app" id="app">
+<aside>
+  <div class="brand"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 3v6c0 5-3.500 8-8 9-4.500-1-8-4-8-9V6z"/><path d="M8.500 12l2.500 2.500 4.500-5"/></svg><div>Defense Guard<small>NIDPS Console</small></div></div>
+  <nav id="nav" aria-label="Main"></nav>
+</aside>
+<div>
+<header>
+  <button class="ctl" id="menu" aria-label="Toggle menu">☰</button>
+  <h1 id="title">Overview</h1>
+  <span class="pill"><span class="dot" id="connDot"></span><span id="connText">Loading</span></span>
+  <input class="ctl" id="search" type="search" placeholder="Search IP, detection, ID…" aria-label="Search incidents">
+  <select class="ctl" id="window" aria-label="Time window"><option value="1h">Last hour</option><option value="6h">Last 6 hours</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option></select>
+  <button class="ctl" id="refresh" aria-label="Refresh">↻</button>
+  <span class="sub">Updated <b id="updated">—</b></span>
+  <span class="sub" id="userName"></span>
+  <button class="ctl" id="logoutButton" hidden>Sign out</button>
+</header>
+<div id="banner" hidden></div>
+<main>
 
-  <div id="toast" class="toast hidden" role="status"></div>
-  <script src="/static/app.js?v=6"></script>
+<section class="view" id="v-overview">
+  <p class="sub" style="letter-spacing:.14em">LIVE DEFENSE POSTURE</p>
+  <h2 style="font-size:24px" id="hello">Good day</h2>
+  <p class="sub" style="margin-bottom:14px">Operational view of the connected NIDPS pipeline.</p>
+  <div class="grid" id="kpis"></div>
+  <div class="grid">
+    <div class="card s8"><div class="head"><div><h2>Decision activity</h2><div class="sub">All decisions in the selected time window, grouped into 12 time buckets</div></div><button class="ctl" id="tableToggle">Table view</button></div>
+      <div class="activity-chart" id="activityChart" role="img" aria-label="Chart of benign and threat decisions over time"></div>
+      <div class="tablewrap" id="activityTable" hidden style="max-height:340px;overflow:auto"></div>
+      <p class="sub" id="activityNote" style="margin-top:8px"></p>
+      <div class="legend"><span><i style="background:var(--benign)"></i>Benign decisions</span><span><i style="background:var(--critical)"></i>Threat decisions</span></div></div>
+    <div class="card s4"><div class="head"><div><h2>Pipeline status</h2><div class="sub">Six-layer service health</div></div><button class="ctl" data-go="pipeline">Details →</button></div><div id="health"></div></div>
+  </div>
+  <div class="grid" id="managerTeamPanel" hidden>
+    <div class="card"><div class="head"><div><h2>Analyst case activity</h2><div class="sub" id="managerTeamNote">Latest saved case updates by analyst</div></div><button class="ctl" data-go="users">Manage accounts →</button></div><div class="tablewrap" id="teamActivity"></div></div>
+  </div>
+  <div class="grid">
+    <div class="card s4"><h2>Threats by severity</h2><div class="sub">Loaded incidents</div><div id="ovSev"></div></div>
+    <div class="card s4"><h2>Top threat sources</h2><div class="sub">By incident count</div><div id="ovSrc"></div></div>
+    <div class="card s4"><h2>Top detections</h2><div class="sub">By incident count</div><div id="ovDet"></div></div>
+  </div>
+  <div class="grid"><div class="card"><div class="head"><div><h2>Priority incidents</h2><div class="sub">Most recent non-benign decisions</div></div><button class="ctl" data-go="incidents">All incidents →</button></div><div class="tablewrap" id="priority"></div></div></div>
+</section>
+
+<section class="view" id="v-desk">
+  <h2 style="font-size:22px">My queue</h2>
+  <p class="sub" style="margin-bottom:14px">Review new alerts, check the evidence, and escalate or flag for expert review.</p>
+  <div class="strip" id="st-desk"></div>
+  <div class="grid">
+    <div class="card s8" id="next"></div>
+    <div class="card s4"><h2>Queue by severity</h2><div id="deskDonut"></div></div>
+  </div>
+  <div class="card" style="margin-bottom:14px"><h2>Waiting for me</h2><div class="tablewrap" id="queue"></div></div>
+  <div class="card"><h2>Already handled</h2><div class="tablewrap" id="handled"></div></div>
+</section>
+
+<section class="view" id="v-guide">
+  <h2 style="margin-bottom:12px">Playbooks</h2>
+  <p class="sub" style="margin-bottom:14px">Safe investigation checks for common detections. Escalate when evidence is unclear.</p>
+  <div class="grid" id="playbooks"></div>
+</section>
+
+<section class="view" id="v-command">
+  <h2 style="font-size:22px">Expert command centre</h2>
+  <p class="sub" style="margin-bottom:14px">Review Junior escalations, false-positive suggestions, and priority service health.</p>
+  <div class="strip" id="st-command"></div>
+  <div class="card" style="margin-bottom:14px"><h2>Escalated to me</h2><div class="tablewrap" id="escalations"></div></div>
+  <div class="grid">
+    <div class="card s4"><h2>Triage progress</h2><div id="triage"></div></div>
+    <div class="card s8"><h2>False-positive suggestions</h2><div class="sub">Review the evidence before confirming or reopening.</div><div class="tablewrap" id="qa"></div></div>
+  </div>
+</section>
+
+<section class="view" id="v-map">
+  <div class="strip" id="st-map"></div>
+  <div class="grid">
+    <div class="card s8"><h2>Threat origin map</h2><div class="sub">Approximate IANA registration-region estimates only; not physical geolocation. Only the API’s top source-IP aggregates are plotted; private and unknown IPs are excluded.</div>
+      <div class="three tall" id="gl-map" role="img" aria-label="Animated world map of threat sources"></div>
+      <div class="legend"><span><i style="background:var(--critical)"></i>Critical</span><span><i style="background:var(--high)"></i>High</span><span><i style="background:var(--medium)"></i>Medium</span><span><i style="background:var(--low)"></i>Low</span></div></div>
+    <div class="card s4"><h2>Incidents by estimated region</h2><div class="sub">Registry-region estimate; not physical location</div><div id="byCountry"></div><h2 style="margin-top:18px">Latest incidents</h2><div id="feed"></div></div>
+  </div>
+</section>
+
+<section class="view" id="v-live">
+  <div class="strip" id="st-live"></div>
+  <div class="card"><div class="head"><div><h2>Live event stream</h2><div class="sub" id="liveNote"></div></div><button class="ctl" id="pause">Pause</button></div><div class="tablewrap" id="stream"></div><div class="pager" id="streamPager"></div></div>
+</section>
+
+<section class="view" id="v-telemetry">
+  <div class="strip" id="st-telemetry"></div>
+  <div class="card">
+    <div class="head"><div><h2>Pipeline telemetry and audit events</h2><div class="sub">Stored Suricata, decision, system, and response records from the authenticated logs API.</div></div></div>
+    <span class="sr-only" id="screen-telemetry">Telemetry event records</span>
+    <div class="head">
+      <div>
+        <select class="ctl" id="logCategory" aria-label="Telemetry category"><option value="">All categories</option><option value="network">Network</option><option value="decision">Decision</option><option value="system">System</option></select>
+        <select class="ctl" id="logLevel" aria-label="Telemetry level"><option value="">All levels</option><option>INFO</option><option>WARNING</option><option>ERROR</option></select>
+        <input class="ctl" id="logSearch" type="search" maxlength="200" placeholder="Search events…" aria-label="Search telemetry">
+        <button class="ctl primary" id="logApply">Apply filters</button>
+      </div>
+      <span class="sub" id="logRetention"></span>
+    </div>
+    <div class="tablewrap" id="telemetryTable"></div>
+    <div class="pager" id="logPager"></div>
+  </div>
+</section>
+
+<section class="view" id="v-incidents">
+  <div class="strip" id="st-incidents"></div>
+  <div class="grid"><div class="card s4"><h2>Severity split</h2><div id="incDonut"></div></div><div class="card s8"><h2>Incidents over time</h2><div class="sub">Threat decisions per period</div><div id="incTime"></div></div></div>
+  <div class="card"><div class="head"><div><h2>Incident queue</h2><div class="sub">Select a row for evidence and explanation</div></div>
+  <div><select class="ctl" id="sevFilter" aria-label="Severity"><option value="">All severities</option><option>critical</option><option>high</option><option>medium</option><option>low</option></select> <button class="ctl" id="csv">Export CSV</button></div></div>
+  <div class="tablewrap" id="incidents"></div><div class="pager" id="pager"></div></div>
+</section>
+
+<section class="view" id="v-analytics">
+  <div class="card" style="margin-bottom:14px"><h2>Attack flow</h2><div class="sub">Who attacked (left), how (middle), and which host (right). Thicker line = more incidents.</div><div class="tablewrap" id="sankey"></div></div>
+  <div class="grid">
+    <div class="card s6"><h2>Threats by severity</h2><div class="sub">Loaded incidents</div><div id="bySev"></div></div>
+    <div class="card s6"><h2>Protocol mix</h2><div class="sub">Loaded decisions</div><div id="byProto"></div></div>
+    <div class="card s6"><h2>Top threat sources</h2><div class="sub">By incident count</div><div id="bySrc"></div></div>
+    <div class="card s6"><h2>Top detections</h2><div class="sub">By incident count</div><div id="byDet"></div></div>
+    <div class="card"><h2>Threat skyline</h2><div class="sub">Incidents by hour of day (columns) and severity (rows)</div><div class="three" id="gl-skyline" role="img" aria-label="3D chart of incidents by hour and severity"></div></div>
+  </div>
+</section>
+
+<section class="view" id="v-network">
+  <div class="strip" id="st-network"></div>
+  <div class="card"><h2>Network map</h2><div class="sub">Hosts and connections from stored decisions (up to 24). Red links carry a threat. Click a host to filter incidents.</div>
+  <div class="three tall" id="gl-network" role="img" aria-label="3D network map"></div>
+  <div class="legend"><span><i style="background:var(--benign)"></i>Host</span><span><i style="background:var(--critical)"></i>Threat source</span></div></div>
+</section>
+
+<section class="view" id="v-assets">
+  <div class="strip" id="st-assets"></div>
+  <div class="grid"><div class="card s8"><h2>Asset exposure register</h2><div class="sub">Local heuristic only: 10 per critical, 6 high, 3 medium, 1 low incident against the host, capped at 100. Not a model or calibrated risk score.</div><div class="tablewrap" id="assets"></div></div>
+  <div class="card s4"><h2>Most targeted</h2><div class="sub">Incidents against each host</div><div id="targets"></div></div></div>
+</section>
+
+<section class="view" id="v-mitre">
+  <div class="strip" id="st-mitre"></div>
+  <div class="card" style="margin-bottom:14px"><h2>MITRE ATT&amp;CK coverage</h2><div class="sub">Incidents per tactic, in attack-chain order. Darker tile = more incidents.</div><div class="mitre" id="matrix2"></div></div>
+  <div class="card"><h2>Observed techniques</h2><div class="tablewrap" id="techniques"></div></div>
+</section>
+
+<section class="view" id="v-pipeline">
+  <div class="strip" id="st-pipeline"></div>
+  <div class="card" id="managerCaptureControls" hidden style="margin-bottom:14px"><div class="head"><div><h2>Live sensor control</h2><div class="sub">Manager-only. Layer controls pause or resume only the selected stage; other layers keep running. While Layer 2 is paused, Suricata continues writing EVE records until ingestion resumes. Layer 6 stays online for control access.</div></div><button class="ctl" id="refreshInterfaces" type="button">Load interfaces</button></div><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><select class="ctl" id="captureInterface" aria-label="Capture interface"><option value="auto">Auto-detect interface</option></select><button class="ctl primary" id="startCapture" type="button">Start Suricata capture</button><button class="ctl" id="stopCapture" type="button">Stop capture</button></div><p class="sub" id="captureMessage" role="status" style="margin-top:10px"></p></div>
+  <div class="card" style="margin-bottom:14px"><h2>Detection pipeline</h2><div class="sub">Live worker counters and measured stage timings. Rates are sampled from counter changes; unavailable measurements are not estimated.</div><div class="three" id="gl-pipeline" role="img" aria-label="3D pipeline diagram"></div></div>
+  <div class="grid"><div class="card s8"><div class="tablewrap" id="services"></div></div><div class="card s4"><h2>Average worker latency by service</h2><div class="sub">Worker processing averages only. Dashboard API round-trip time is reported separately.</div><div id="latency"></div></div></div>
+</section>
+
+<section class="view" id="v-rules">
+  <div class="strip" id="st-rules"></div>
+  <div class="card"><h2>IPS rules</h2><div class="sub" style="margin-bottom:12px">Rules are created only from a reviewed decision using server-side approval safeguards. Revocation requires Manager authorization.</div>
+  <div class="tablewrap" id="rules"></div></div>
+  <div class="card" style="margin-top:14px"><h2>Unblocked threat sources</h2><div class="sub">Sources with incidents and no active rule</div><div class="tablewrap" id="unblocked"></div></div>
+</section>
+
+<section class="view" id="v-models">
+  <div class="grid" id="modelKpis"></div>
+  <div class="grid"><div class="card s4"><h2>Verdict split</h2><div id="verdicts"></div></div><div class="card s8"><h2>Model confidence</h2><div class="sub">Per-decision confidence is not exposed by the live API.</div><div id="confidence"></div></div></div>
+  <div class="grid"><div class="card s6"><h2>Feature influence</h2><div class="sub">Per-decision feature contributions are not exposed by the live API.</div><div id="features"></div></div>
+  <div class="card s6"><h2>Confusion matrix</h2><div class="sub">Requires independent model evaluation evidence.</div><div class="tablewrap" id="matrix"></div></div></div>
+</section>
+
+<section class="view" id="v-reports">
+  <div class="grid"><div class="card s6"><h2>Live report summary</h2><p id="summary" style="margin:10px 0"></p>
+  <p class="sub">Summary and exports use only records returned by authenticated SOC APIs. Use the browser print dialog to save this live view as PDF.</p>
+  <p style="margin-top:14px"><button class="ctl primary" id="printReport">Print / Save as PDF</button></p></div>
+  <div class="card s6"><h2>Export live data</h2><p class="sub" style="margin:10px 0 16px">Exports contain the current API response only. No generated telemetry or model metrics are added.</p>
+  <p><button class="ctl" id="csv2">Incidents CSV</button> <button class="ctl" id="json">Snapshot JSON</button></p></div></div>
+</section>
+
+<section class="view" id="v-settings">
+  <div class="card s6" style="max-width:640px"><h2>Display preferences</h2><p class="sub" style="margin:8px 0">New decisions update over the authenticated live connection when available. This interval is the fallback refresh for health and dashboard data.</p>
+  <form id="settings" style="display:grid;gap:10px">
+  <label>Fallback refresh <select class="ctl" name="every"><option value="0">Off</option><option value="10">10 s</option><option value="30">30 s</option><option value="60">60 s</option></select></label>
+  <label><input type="checkbox" name="motion"> Animate 3D views</label>
+  <button class="ctl primary">Save</button></form></div>
+</section>
+
+<section class="view" id="v-users">
+  <div class="card" style="max-width:760px;margin-bottom:14px">
+    <h2>Provision analyst account</h2>
+    <p class="sub" style="margin:8px 0 14px">Create a unique Tier-1 or Tier-2 account. Junior access is limited to triage, playbooks, incident evidence and live threat events; Expert access includes investigation and operational review. No shared default credentials are created.</p>
+    <form id="userCreateForm" style="display:grid;gap:10px">
+      <label>Username<input class="ctl" name="username" minlength="3" maxlength="64" pattern="[A-Za-z0-9._@-]+" autocomplete="off" required></label>
+      <label>Dashboard role<select class="ctl" name="role"><option value="tier1">Tier-1 · Junior SOC Analyst</option><option value="tier2">Tier-2 · Expert SOC Analyst</option></select></label>
+      <label>Initial password<input class="ctl" name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <label>Confirm initial password<input class="ctl" name="password_confirmation" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <p class="sub">Use a unique password with at least 12 non-space characters. It is stored as a password hash and cannot be viewed later.</p>
+      <button class="ctl primary">Create account</button>
+      <p class="auth-error" id="userCreateError" role="alert" hidden></p>
+    </form>
+  </div>
+  <div class="card"><div class="head"><div><h2>Analyst accounts</h2><div class="sub">Manager-only local account roster</div></div><button class="ctl" id="refreshUsers" type="button">Refresh</button></div><div class="tablewrap" id="localUsers"></div><p class="sub" style="margin-top:8px">For organizational Entra accounts, roles are assigned in Entra; this local account list is not used in production.</p></div>
+</section>
+</main>
+<footer>DEFENSE GUARD · SOC CONSOLE</footer>
+</div>
+</div>
+</div>
+<div id="drawer" role="dialog" aria-label="Incident detail"></div><div id="scrim"></div>
+<div class="tip" id="tip"></div><div id="toast" role="status"></div>
+
+<script type="module" src="/static/app.js?v=26"></script>
 </body>
 </html>

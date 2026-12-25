@@ -144,19 +144,19 @@ class AsyncXAIWorker:
                 if self.config.skip_benign and decision.get("final_verdict") == "BENIGN":
                     with self._lock:
                         self._skipped_benign += 1
+                    ack_ids.append(msg.message_id)
                     continue
 
                 bundle = self.explain_decision(decision)
                 self.broker.publish(self.config.output_stream, bundle)
                 self.broker.publish_pubsub(self.config.dashboard_channel, bundle)
                 bundles.append(bundle)
+                ack_ids.append(msg.message_id)
             except Exception as exc:
                 with self._lock:
                     self._errors += 1
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Layer 5 XAI failed on message %s: %s", msg.message_id, exc)
-            finally:
-                ack_ids.append(msg.message_id)
 
         if ack_ids:
             self.broker.ack(self.config.input_stream, self.config.consumer_group, ack_ids)

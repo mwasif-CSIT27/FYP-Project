@@ -129,7 +129,7 @@ class TestInferenceLayer(unittest.TestCase):
         self.assertEqual(m["backend"], "redis")
 
     def test_error_isolation_and_publish_benign_filter(self):
-        ing_cfg = IngestionConfig(backend="memory")
+        ing_cfg = IngestionConfig(backend="memory", stream_claim_idle_ms=0)
         inf_cfg = InferenceConfig(publish_benign=False)
         broker = MemoryStreamBroker(ing_cfg)
         worker = MLInferenceWorker(
@@ -166,6 +166,9 @@ class TestInferenceLayer(unittest.TestCase):
         self.assertEqual(len(envelopes), 1)
         self.assertEqual(envelopes[0]["flow_id"], 9002)
         self.assertEqual(worker.metrics()["errors"], 1)
+
+        self.assertEqual(worker.run_once(), [])
+        self.assertEqual(worker.metrics()["errors"], 2)
 
         if envelopes[0]["ml_result"]["verdict"] == "BENIGN":
             out_msgs = broker.read_batch(inf_cfg.output_stream, "g1", "c1", count=10, block_ms=5)

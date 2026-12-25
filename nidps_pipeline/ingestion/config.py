@@ -36,6 +36,7 @@ class IngestionConfig:
     stream_maxlen: int = int(os.environ.get("NIDPS_STREAM_MAXLEN","100000"))
     batch_size: int = int(os.environ.get("NIDPS_BATCH_SIZE","64"))
     block_ms: int = int(os.environ.get("NIDPS_BLOCK_MS","25"))
+    stream_claim_idle_ms: int = int(os.environ.get("NIDPS_STREAM_CLAIM_IDLE_MS", "60000"))
     alert_cache_ttl_s: float = float(os.environ.get("NIDPS_ALERT_TTL_S","120.0"))
     alert_cache_maxsize: int = int(os.environ.get("NIDPS_ALERT_MAXSIZE","50000"))
     eve_path: Path = SURICATA_EVE_PATH
@@ -51,6 +52,8 @@ class IngestionConfig:
             raise ValueError("stream_maxlen must be positive.")
         if self.batch_size <= 0:
             raise ValueError("batch_size must be positive.")
+        if self.stream_claim_idle_ms < 0:
+            raise ValueError("stream_claim_idle_ms must be non-negative.")
         if self.alert_cache_ttl_s <= 0:
             raise ValueError("alert_cache_ttl_s must be positive.")
         if self.alert_cache_maxsize <= 0:

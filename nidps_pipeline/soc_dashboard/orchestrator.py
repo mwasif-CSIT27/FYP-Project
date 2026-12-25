@@ -8,6 +8,7 @@ import json
 import math
 import psycopg2
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,10 @@ from xai import AsyncXAIWorker, XAIConfig
 from .config import DashboardConfig
 from .enforcer import SafeIPSEnforcer
 from .store import SIEMStore
+
+
+class PipelineLayerPausedError(RuntimeError):
+    """Raised when an event is submitted while live ingestion is paused."""
 
 
 class PipelineOrchestrator:
@@ -83,6 +88,13 @@ class PipelineOrchestrator:
         self._last_health_signature: Optional[Tuple[Any, ...]] = None
         self._last_backup_signature: Optional[Tuple[str, int, int]] = None
         self._last_backup_integrity: Optional[str] = None
+        self._processing_lock = threading.RLock()
+        self._processing_layers = {
+            "layer2_ingestion": True,
+            "layer3_ml_inference": True,
+            "layer4_decision_fusion": True,
+            "layer5_async_xai": True,
+        }
         self.seek_eve_to_end()
 
     @staticmethod
@@ -331,75 +343,156 @@ class PipelineOrchestrator:
 
     def start_live_suricata(self, interface: str = "auto") -> Dict[str, Any]:
         """Start Layer 1 Suricata live capture cleanly without crashing on permission errors."""
-        if self.suricata.is_running():
-            result = {"running": True, "pid": self.suricata.status().get("pid"), "message": "Already running"}
+        with self._processing_lock:
+            if self.suricata.is_running():
+                result = {"running": True, "pid": self.suricata.status().get("pid"), "message": "Already running"}
+                self.store.save_system_log(
+                    "INFO", "suricata", "sensor_start_requested", result["message"], result
+                )
+                return result
+            resolved = self.suricata.resolve_interface(interface)
+            pid = self.suricata.start_live(interface=resolved, mode="ids")
+            time.sleep(1.0)
+            if not self.suricata.is_running():
+                code = self.suricata.stop()
+                result = {
+                    "running": False,
+                    "pid": None,
+                    "device": resolved,
+                    "exit_code": code,
+                    "message": (
+                        "Suricata exited immediately (on Windows, live Npcap capture requires "
+                        "running PowerShell as Administrator)."
+                    ),
+                }
+                self.store.save_system_log(
+                    "ERROR", "suricata", "sensor_start_failed", result["message"], result
+                )
+                return result
+            result = {"running": True, "pid": pid, "device": resolved, "message": "Live capture active"}
             self.store.save_system_log(
-                "INFO", "suricata", "sensor_start_requested", result["message"], result
+                "INFO", "suricata", "sensor_started", result["message"], result
             )
             return result
-        resolved = self.suricata.resolve_interface(interface)
-        pid = self.suricata.start_live(interface=resolved, mode="ids")
-        # Brief 1.0s health check to detect immediate non-Admin Npcap exit
-        time.sleep(1.0)
-        if not self.suricata.is_running():
-            code = self.suricata.stop()
-            result = {
-                "running": False,
-                "pid": None,
-                "device": resolved,
-                "exit_code": code,
-                "message": (
-                    "Suricata exited immediately (on Windows, live Npcap capture requires "
-                    "running PowerShell as Administrator)."
-                ),
-            }
-            self.store.save_system_log(
-                "ERROR", "suricata", "sensor_start_failed", result["message"], result
-            )
-            return result
-        result = {"running": True, "pid": pid, "device": resolved, "message": "Live capture active"}
-        self.store.save_system_log(
-            "INFO", "suricata", "sensor_started", result["message"], result
-        )
-        return result
 
     def stop_live_suricata(self) -> Dict[str, Any]:
         """Stop Layer 1 Suricata live capture if running."""
-        was_running = self.suricata.is_running()
-        code = self.suricata.stop()
-        result = {"running": False, "was_running": was_running, "exit_code": code}
-        self.store.save_system_log(
-            "WARNING" if was_running else "INFO",
-            "suricata",
-            "sensor_stopped" if was_running else "sensor_stop_requested",
-            "Live sensor stopped." if was_running else "Live sensor was already stopped.",
-            result,
-        )
-        return result
+        with self._processing_lock:
+            was_running = self.suricata.is_running()
+            code = self.suricata.stop()
+            result = {"running": False, "was_running": was_running, "exit_code": code}
+            self.store.save_system_log(
+                "WARNING" if was_running else "INFO",
+                "suricata",
+                "sensor_stopped" if was_running else "sensor_stop_requested",
+                "Live sensor stopped." if was_running else "Live sensor was already stopped.",
+                result,
+            )
+            return result
+
+    def is_layer_enabled(self, layer_id: str) -> bool:
+        if layer_id == "layer1_suricata":
+            return self.suricata.is_running()
+        if layer_id == "layer6_siem_dashboard":
+            return True
+        with self._processing_lock:
+            if layer_id not in self._processing_layers:
+                raise ValueError(f"Unsupported pipeline layer: {layer_id}")
+            return self._processing_layers[layer_id]
+
+    def control_pipeline_layer(
+        self,
+        layer_id: str,
+        enabled: bool,
+        interface: str = "auto",
+    ) -> Dict[str, Any]:
+        """Start or stop only the requested pipeline layer."""
+        layer_order = {
+            "layer1_suricata": 1,
+            "layer2_ingestion": 2,
+            "layer3_ml_inference": 3,
+            "layer4_decision_fusion": 4,
+            "layer5_async_xai": 5,
+        }
+        if layer_id not in layer_order:
+            raise ValueError(f"Pipeline layer {layer_id!r} cannot be controlled from this dashboard.")
+
+        affected_layers = [layer_id]
+        with self._processing_lock:
+            if layer_id == "layer1_suricata":
+                result = (
+                    self.start_live_suricata(interface)
+                    if enabled
+                    else self.stop_live_suricata()
+                )
+                if enabled and not result.get("running"):
+                    return {
+                        "layer_id": layer_id,
+                        "enabled": False,
+                        "affected_layers": affected_layers,
+                        "message": result.get("message", "Suricata did not start."),
+                    }
+            else:
+                self._processing_layers[layer_id] = enabled
+                result = {
+                    "running": enabled,
+                    "message": f"{layer_id} {'started' if enabled else 'paused'}.",
+                }
+
+            self.store.save_system_log(
+                "INFO" if enabled else "WARNING",
+                "pipeline",
+                "layer_started" if enabled else "layer_paused",
+                result.get("message", ""),
+                {"layer_id": layer_id, "affected_layers": affected_layers},
+            )
+            return {
+                "layer_id": layer_id,
+                "enabled": self.is_layer_enabled(layer_id),
+                "affected_layers": affected_layers,
+                "message": result.get("message", ""),
+            }
 
     def process_eve_lines(self, lines: List[str]) -> Dict[str, Any]:
         """Push Suricata `eve.json` lines through L2 -> L3 -> L4 -> L5 -> L6 SIEMStore."""
+        with self._processing_lock:
+            if not self._processing_layers["layer2_ingestion"]:
+                raise PipelineLayerPausedError("Layer 2 ingestion is paused.")
+            return self._process_eve_lines_locked(lines)
+
+    def process_new_eve_lines(self, max_lines: int = 512) -> Optional[Dict[str, Any]]:
+        """Atomically tail and process new EVE records unless Layer 2 is paused."""
+        with self._processing_lock:
+            if not self._processing_layers["layer2_ingestion"]:
+                return None
+            lines = self.read_new_eve_lines(max_lines=max_lines)
+            return self._process_eve_lines_locked(lines)
+
+    def _process_eve_lines_locked(self, lines: List[str]) -> Dict[str, Any]:
         self.store.save_network_event_logs(lines)
         for line in lines:
             self.ingestor.ingest_line(line)
 
-        while self.ml_worker.run_once():
-            pass
+        if self._processing_layers["layer3_ml_inference"]:
+            while self.ml_worker.run_once():
+                pass
 
         decisions: List[Dict[str, Any]] = []
-        while True:
-            batch = self.fusion_worker.run_once()
-            if not batch:
-                break
-            decisions.extend(batch)
+        if self._processing_layers["layer4_decision_fusion"]:
+            while True:
+                batch = self.fusion_worker.run_once()
+                if not batch:
+                    break
+                decisions.extend(batch)
         self.store.save_decisions_batch(decisions)
 
         xai_bundles: List[Dict[str, Any]] = []
-        while True:
-            x_batch = self.xai_worker.run_once()
-            if not x_batch:
-                break
-            xai_bundles.extend(x_batch)
+        if self._processing_layers["layer5_async_xai"]:
+            while True:
+                x_batch = self.xai_worker.run_once()
+                if not x_batch:
+                    break
+                xai_bundles.extend(x_batch)
         self.store.save_xai_bundles_batch(xai_bundles)
 
         return {
@@ -408,27 +501,35 @@ class PipelineOrchestrator:
             "xai_bundles": xai_bundles,
         }
 
-    def system_health(self) -> Dict[str, Any]:
+    def system_health(
+        self,
+        include_kpis: bool = True,
+        include_readiness: bool = True,
+    ) -> Dict[str, Any]:
         """Return live status across all 6 layers."""
         sur_status = self.suricata.status()
         layer2 = self.ingestor.metrics()
         layer3 = self.ml_worker.metrics()
         layer4 = self.fusion_worker.metrics()
         layer5 = self.xai_worker.metrics()
+        with self._processing_lock:
+            processing_layers = dict(self._processing_layers)
         layers = {
             "layer1_suricata": {
                 "ready": bool(sur_status.get("binary_path")),
+                "enabled": bool(sur_status.get("running", False)),
                 "version": (sur_status.get("capabilities") or {}).get("version"),
                 "npcap": (sur_status.get("capabilities") or {}).get("npcap"),
                 "running_live": sur_status.get("running", False),
             },
-            "layer2_ingestion": layer2,
-            "layer3_ml_inference": layer3,
-            "layer4_decision_fusion": layer4,
-            "layer5_async_xai": layer5,
+            "layer2_ingestion": {**layer2, "enabled": processing_layers["layer2_ingestion"]},
+            "layer3_ml_inference": {**layer3, "enabled": processing_layers["layer3_ml_inference"]},
+            "layer4_decision_fusion": {**layer4, "enabled": processing_layers["layer4_decision_fusion"]},
+            "layer5_async_xai": {**layer5, "enabled": processing_layers["layer5_async_xai"]},
             "layer6_siem_dashboard": {
+                "enabled": True,
                 "db_target": self.dashboard_config.db_target,
-                "kpis": self.store.summary_kpis(),
+                "kpis": self.store.summary_kpis() if include_kpis else None,
             },
         }
 
@@ -444,12 +545,17 @@ class PipelineOrchestrator:
             warnings.append(f"{errors} worker error(s) have been recorded.")
         if not sur_status.get("running", False):
             warnings.append("Live Suricata capture is not active.")
+        for layer_id, enabled in processing_layers.items():
+            if not enabled:
+                label = layer_id.replace("layer", "Layer ").replace("_", " ")
+                warnings.append(f"{label} is paused; events may be delayed at this stage.")
         health_signature = (
             "degraded" if warnings else "healthy",
             layer2.get("backend"),
             fallback_reason,
             errors,
             bool(sur_status.get("running", False)),
+            tuple(sorted(processing_layers.items())),
         )
         if health_signature != self._last_health_signature:
             self.store.save_system_log(
@@ -469,8 +575,33 @@ class PipelineOrchestrator:
 
         loopback_hosts = {"127.0.0.1", "::1", "localhost"}
         remote_binding = self.dashboard_config.host.strip().lower() not in loopback_hosts
+        security = {
+            "authentication": (
+                "entra_oidc"
+                if self.dashboard_config.oidc_configured
+                else "local_manager"
+                if self.dashboard_config.local_manager_auth_enabled
+                else "not_configured"
+            ),
+            "configured_bind_host": self.dashboard_config.host,
+            "remote_access_allowed": False,
+            "local_mutations_enabled": self.dashboard_config.allow_unauthenticated_local_actions,
+            "active_authenticated_sessions": None,
+            "production_mode": self.dashboard_config.production_mode,
+        }
+        if not include_readiness:
+            return {
+                "status": "degraded" if warnings else "healthy",
+                "warnings": warnings,
+                "production_readiness": None,
+                "security": security,
+                "log_retention_days": self.dashboard_config.log_retention_days,
+                "layers": layers,
+            }
+
         broker_health = layer2.get("broker_health") or {}
         authenticated_sessions = self.store.count_authenticated_sessions()
+        security["active_authenticated_sessions"] = authenticated_sessions
         role_session_ready = (
             self.dashboard_config.production_mode
             and self.dashboard_config.oidc_configured
@@ -611,14 +742,7 @@ class PipelineOrchestrator:
                 "status": readiness_status,
                 "checks": checks,
             },
-            "security": {
-                "authentication": "entra_oidc" if self.dashboard_config.oidc_configured else "not_configured",
-                "configured_bind_host": self.dashboard_config.host,
-                "remote_access_allowed": False,
-                "local_mutations_enabled": self.dashboard_config.allow_unauthenticated_local_actions,
-                "active_authenticated_sessions": authenticated_sessions,
-                "production_mode": self.dashboard_config.production_mode,
-            },
+            "security": security,
             "log_retention_days": self.dashboard_config.log_retention_days,
             "layers": layers,
         }

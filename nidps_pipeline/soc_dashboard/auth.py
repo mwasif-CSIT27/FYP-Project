@@ -1,12 +1,15 @@
 """Server-side browser sessions and production request security."""
 from __future__ import annotations
 
+import base64
 from http.cookies import CookieError, SimpleCookie
+import hashlib
 import hmac
 import secrets
 import time
 from typing import Any, Dict, Optional
 
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
@@ -14,6 +17,36 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import DashboardConfig
 from .store import SIEMStore
+
+_PASSWORD_HASH_ITERATIONS = 600_000
+
+
+def create_password_hash(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PASSWORD_HASH_ITERATIONS
+    )
+    return "pbkdf2_sha256${}${}${}".format(
+        _PASSWORD_HASH_ITERATIONS,
+        base64.urlsafe_b64encode(salt).decode("ascii"),
+        base64.urlsafe_b64encode(digest).decode("ascii"),
+    )
+
+
+def verify_password_hash(password: str, encoded_hash: str) -> bool:
+    try:
+        algorithm, iteration_text, salt_text, digest_text = encoded_hash.split("$", 3)
+        iterations = int(iteration_text)
+        salt = base64.urlsafe_b64decode(salt_text)
+        expected_digest = base64.urlsafe_b64decode(digest_text)
+    except (ValueError, TypeError):
+        return False
+    if algorithm != "pbkdf2_sha256" or not 100_000 <= iterations <= 2_000_000:
+        return False
+    actual_digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    )
+    return hmac.compare_digest(actual_digest, expected_digest)
 
 
 class SessionState(dict):
@@ -79,7 +112,11 @@ class DashboardSessionMiddleware:
 
         headers = Headers(scope=scope)
         session_token = self._read_session_token(headers.get("cookie", ""))
-        session_data = self.store.load_auth_session(session_token) if session_token else None
+        session_data = (
+            await run_in_threadpool(self.store.load_auth_session, session_token)
+            if session_token
+            else None
+        )
         session = SessionState(session_data)
         scope["session"] = session
         scope["auth_session_token"] = session_token
@@ -121,6 +158,67 @@ class DashboardSessionMiddleware:
     ) -> Optional[Response]:
         path = request.url.path
         method = request.method.upper()
+        if self.config.local_manager_auth_enabled:
+            if path == "/api/ingest/eve" and self.config.ingest_token:
+                supplied = headers.get("authorization", "")
+                expected = f"Bearer {self.config.ingest_token}"
+                if hmac.compare_digest(supplied, expected):
+                    request.scope["service_ingest_authorized"] = True
+                    return None
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Valid service credentials required."},
+                )
+            public_paths = {
+                "/healthz",
+                "/api/session",
+                "/auth/local-setup",
+                "/auth/local-login",
+            }
+            if path in public_paths or path.startswith("/static/") or path == "/":
+                if method in {"POST", "PUT", "PATCH", "DELETE"} and not self._valid_origin(
+                    headers.get("origin"), request
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Request origin is not allowed."},
+                    )
+                return None
+
+            if self.store.get_local_manager_account() is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Complete SOC Manager setup before using the dashboard."},
+                )
+
+            user = session.get("user")
+            if not isinstance(user, dict):
+                if path.startswith("/api/"):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "SOC Manager sign-in required."},
+                    )
+                return RedirectResponse("/", status_code=303)
+
+            if method in {"POST", "PUT", "PATCH", "DELETE"}:
+                if not self._valid_origin(headers.get("origin"), request):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Request origin is not allowed."},
+                    )
+                expected_csrf = session.get("csrf_token")
+                supplied_csrf = headers.get("x-csrf-token")
+                if (
+                    not isinstance(expected_csrf, str)
+                    or not isinstance(supplied_csrf, str)
+                    or not hmac.compare_digest(expected_csrf, supplied_csrf)
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "CSRF token is missing or invalid."},
+                    )
+            return None
+
         if not self.config.production_mode:
             if (
                 path.startswith("/api/")
@@ -142,6 +240,7 @@ class DashboardSessionMiddleware:
 
         if path in {
             "/healthz",
+            "/api/session",
             "/auth/login",
             "/auth/callback",
             "/auth/signed-out",
@@ -186,7 +285,7 @@ class DashboardSessionMiddleware:
             )
 
         if method in {"POST", "PUT", "PATCH", "DELETE"}:
-            if not self._valid_origin(headers.get("origin")):
+            if not self._valid_origin(headers.get("origin"), request):
                 self.store.save_system_log(
                     "WARNING",
                     "authorization",
@@ -212,10 +311,13 @@ class DashboardSessionMiddleware:
                 return JSONResponse(status_code=403, content={"detail": "CSRF token is missing or invalid."})
         return None
 
-    def _valid_origin(self, origin: Optional[str]) -> bool:
+    def _valid_origin(self, origin: Optional[str], request: Optional[Request] = None) -> bool:
         if not origin:
             return False
-        return origin.rstrip("/") == self.config.public_base_url
+        expected_origin = self.config.public_base_url
+        if not self.config.production_mode and request is not None:
+            expected_origin = f"{request.url.scheme}://{request.headers.get('host', '')}"
+        return origin.rstrip("/") == expected_origin
 
     def _allow_websocket(
         self,
@@ -223,6 +325,15 @@ class DashboardSessionMiddleware:
         headers: Headers,
         session: SessionState,
     ) -> bool:
+        if self.config.local_manager_auth_enabled:
+            if self.store.get_local_manager_account() is None:
+                return False
+            if not isinstance(session.get("user"), dict):
+                return False
+            origin = headers.get("origin")
+            host = headers.get("host", "")
+            scheme = "https" if scope.get("scheme") == "wss" else "http"
+            return bool(origin and origin.rstrip("/") == f"{scheme}://{host}")
         if not self.config.production_mode:
             return True
         if not isinstance(session.get("user"), dict):

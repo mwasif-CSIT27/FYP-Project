@@ -81,10 +81,12 @@ class DecisionFusionWorker:
                 try:
                     self.alert_cache.put(msg.payload)
                     drained += 1
-                except Exception as exc:
-                    logger.warning("Failed caching alert %s: %s", msg.message_id, exc)
-                finally:
                     ack_ids.append(msg.message_id)
+                except Exception as exc:
+                    with self._lock:
+                        self._errors += 1
+                        self._last_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning("Failed caching alert %s: %s", msg.message_id, exc)
             if ack_ids:
                 self.broker.ack(self.config.alert_input_stream, self.config.alert_consumer_group, ack_ids)
         return drained
@@ -108,12 +110,13 @@ class DecisionFusionWorker:
 
         decisions: List[Dict[str, Any]] = []
         ack_ids: List[str] = []
+        alert_flow_ids: List[Any] = []
 
         for msg in ml_msgs:
             try:
                 ml_env = msg.payload
                 flow_id = ml_env.get("flow_id")
-                sur_alert = self.alert_cache.pop(flow_id) if flow_id is not None else None
+                sur_alert = self.alert_cache.get(flow_id) if flow_id is not None else None
                 decision = self.engine.fuse(ml_env, suricata_alert=sur_alert)
 
                 verdict = decision["final_verdict"]
@@ -143,16 +146,20 @@ class DecisionFusionWorker:
                     self.broker.publish_pubsub(self.config.dashboard_channel, decision)
 
                 decisions.append(decision)
+                ack_ids.append(msg.message_id)
+                if sur_alert is not None:
+                    alert_flow_ids.append(flow_id)
             except Exception as exc:
                 with self._lock:
                     self._errors += 1
                     self._last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Layer 4 fusion failed on message %s: %s", msg.message_id, exc)
-            finally:
-                ack_ids.append(msg.message_id)
 
         if ack_ids:
-            self.broker.ack(self.config.ml_input_stream, self.config.consumer_group, ack_ids)
+            acked = self.broker.ack(self.config.ml_input_stream, self.config.consumer_group, ack_ids)
+            if acked == len(ack_ids):
+                for flow_id in alert_flow_ids:
+                    self.alert_cache.pop(flow_id)
         return decisions
 
     def run_forever(self, stop_event: Optional[threading.Event] = None) -> None:

@@ -49,6 +49,12 @@ Start the complete live system. The launcher lists active capture interfaces so 
 .\.venv\Scripts\python.exe start_system\app.py
 ```
 
+Open the dashboard at `http://127.0.0.1:8000`. The launcher also reports the selected capture adapter and its private IP. The dashboard reads real stored pipeline records and refreshes from the running system; existing database history is retained. On the first visit in development, create the SOC Manager account in the setup screen; later visits require that username and password. Production sign-in remains Microsoft Entra ID. The dashboard's network topology uses only stored live pipeline decisions.
+
+The app stays bound to loopback. A private `192.168.x.x` capture-interface address is not itself a dashboard URL: access from other devices is enabled only through the authenticated HTTPS reverse proxy configured with `NIDPS_PUBLIC_BASE_URL` and Entra ID. When that production endpoint is configured, the launcher prints it; otherwise LAN access is explicitly reported as disabled. Do not bind the dashboard directly to `0.0.0.0` or expose port 8000 over plain HTTP.
+
+The first-run screen can optionally offer a browser download of the Manager credentials as a plaintext `.txt` file after you explicitly confirm. Move it to an approved password vault and securely remove the download; credentials are not stored in the repository. For organizational deployment, use the placeholder-only [production environment template](deploy/windows/production.env.example) and follow the deployment gates in [the pipeline guide](nidps_pipeline/README.md).
+
 You can select a known adapter without the prompt using `--interface "Ethernet"`. `--no-suricata` is an explicit partial mode that starts Layers 2-6 without live Layer 1 capture. For preflight or other options, run `.\.venv\Scripts\python.exe start_system\app.py --help`.
 
 While running, the terminal refreshes a fixed live-status panel every 10 seconds instead of appending status lines. It shows capture/EVE freshness, ingestion and inference totals, fusion/XAI progress, dashboard readiness, and the latest layer error.

@@ -11,8 +11,9 @@ if str(_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_PIPELINE_DIR))
 
 from fusion import AlertDeduplicator, DecisionFusionEngine, DecisionFusionWorker, FusionConfig
+from fusion.taxonomy import map_suricata_to_canonical_class
 from inference import InferenceConfig, MLInferenceWorker
-from ingestion import EveIngestor, IngestionConfig, RedisStreamBroker
+from ingestion import EveIngestor, IngestionConfig, MemoryStreamBroker, RedisStreamBroker
 from predictor import NIDPSPipeline
 
 
@@ -227,6 +228,25 @@ class TestFusionLayer(unittest.TestCase):
         self.assertEqual(fake_client.xpending(fus_cfg.ml_input_stream, fus_cfg.consumer_group)["pending"], 0)
         self.assertEqual(fake_client.xpending(fus_cfg.alert_input_stream, fus_cfg.alert_consumer_group)["pending"], 0)
 
+    def test_fusion_worker_retries_failed_ml_message(self):
+        ing_cfg = IngestionConfig(backend="memory", stream_claim_idle_ms=0)
+        fus_cfg = FusionConfig(block_ms=0)
+        broker = MemoryStreamBroker(ing_cfg)
+        worker = DecisionFusionWorker(
+            config=fus_cfg,
+            ingestion_config=ing_cfg,
+            broker=broker,
+        )
+        broker.publish(
+            fus_cfg.ml_input_stream,
+            {"flow_id": 12, "ml_result": "invalid"},
+        )
+
+        self.assertEqual(worker.run_once(), [])
+        self.assertEqual(worker.metrics()["errors"], 1)
+        self.assertEqual(worker.run_once(), [])
+        self.assertEqual(worker.metrics()["errors"], 2)
+
     def test_harmless_noise_guards_preserve_real_attacks(self):
         engine = DecisionFusionEngine(FusionConfig())
 
@@ -263,6 +283,18 @@ class TestFusionLayer(unittest.TestCase):
         in_https["proto"] = "TCP"
         in_https["raw_flow"] = {"packets": 1, "flag_syn": 1, "flag_ack": 0, "src_unique_dst_ports_60s": 1}
         self.assertEqual(engine.fuse(in_https, None)["final_verdict"], "ML_EVASION_ATTACK")
+
+    def test_suricata_ssh_scan_is_not_mislabeled_as_brute_force(self):
+        scan_class = map_suricata_to_canonical_class({
+            "signature": "ET SCAN Potential SSH Scan",
+            "category": "Scan",
+        })
+        brute_force_class = map_suricata_to_canonical_class({
+            "signature": "ET SCAN SSH Brute Force Attempt",
+            "category": "Attempted Administrator Privilege Gain",
+        })
+        self.assertEqual(scan_class, "reconnaissance")
+        self.assertEqual(brute_force_class, "brute-force")
 
 
 if __name__ == "__main__":
